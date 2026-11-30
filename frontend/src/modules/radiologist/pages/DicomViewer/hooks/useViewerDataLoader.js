@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import * as csCore from "@cornerstonejs/core";
+import { createViewerEngine, watchGraphicsLoss, destroyRenderingEngine, GRAPHICS_LOST_MESSAGE } from "../dicom/utils/gpuLifecycle";
 import {
   ToolGroupManager,
   Enums as ToolsEnums,
@@ -76,31 +77,6 @@ export const toSameOriginUrl = (url) => {
   } catch {
     return url;
   }
-};
-
-/**
- * Warm Cornerstone's cache for the rest of the stack, outward from the slice
- * the user is actually looking at, with bounded concurrency so we never
- * saturate the browser's per-host connection pool while they're scrolling.
- */
-const PREFETCH_CONCURRENCY = 6;
-const prefetchStack = (imageIds, centerIdx, isCancelled) => {
-  const order = [];
-  for (let d = 1; d < imageIds.length; d++) {
-    const hi = centerIdx + d;
-    const lo = centerIdx - d;
-    if (hi < imageIds.length) order.push(imageIds[hi]);
-    if (lo >= 0) order.push(imageIds[lo]);
-  }
-  let cursor = 0;
-  const worker = async () => {
-    while (cursor < order.length) {
-      if (isCancelled?.()) return;
-      const id = order[cursor++];
-      try { await csCore.imageLoader.loadAndCacheImage(id); } catch { /* skip bad slice */ }
-    }
-  };
-  for (let i = 0; i < PREFETCH_CONCURRENCY; i++) worker();
 };
 
 /** Poll for element layout using rAF instead of a fixed sleep. */
@@ -293,6 +269,7 @@ export default function useViewerDataLoader({
     let localEngine = null;
     let localToolGroupId = null;
     let createdBlobUrl = null; // track so we can revoke on cleanup
+    let sizeObserver = null;
 
     // Phase 2/3: compare, multi-grid, and volume modes are owned by their own
     // loaders. We do nothing here so we don't double-init on the same DOM refs.
@@ -355,9 +332,7 @@ export default function useViewerDataLoader({
           const prevToolGroupId = toolGroupIdRef.current;
           if (prevToolGroupId) ToolGroupManager.destroyToolGroup(prevToolGroupId);
         } catch {}
-        try {
-          renderingEngineRef.current?.destroy();
-        } catch {}
+        destroyRenderingEngine(renderingEngineRef.current);
         renderingEngineRef.current = null;
 
         setLoading(true);
@@ -378,9 +353,37 @@ export default function useViewerDataLoader({
         toolGroupIdRef.current = toolGroupId;
         localToolGroupId = toolGroupId;
 
-        const engine = new csCore.RenderingEngine(renderingEngineId);
+        // Draws through the page's shared WebGL contexts; fails with a readable
+        // message when the browser has no WebGL to give.
+        const engine = createViewerEngine(renderingEngineId);
         localEngine = engine;
         renderingEngineRef.current = engine;
+        watchGraphicsLoss(engine, () => {
+          if (cancelled) return;
+          console.error("[useViewerDataLoader] WebGL context lost");
+          cancelled = true;
+          destroyRenderingEngine(engine);
+          if (renderingEngineRef.current === engine) renderingEngineRef.current = null;
+          setLoading(false);
+          setError(GRAPHICS_LOST_MESSAGE);
+        });
+
+        /* The viewport is created as soon as its element is bigger than 10px,
+           which can be before the page has finished laying out. Without this
+           the image stayed drawn at that first size (e.g. a 153x22 canvas in
+           the corner for a single-image study). */
+        const followElementSize = (elements) => {
+          if (typeof ResizeObserver === "undefined") return;
+          let frame = 0;
+          sizeObserver = new ResizeObserver(() => {
+            cancelAnimationFrame(frame);
+            frame = requestAnimationFrame(() => {
+              if (cancelled) return;
+              try { engine.resize(true, true); engine.render(); } catch { /* engine gone */ }
+            });
+          });
+          elements.filter(Boolean).forEach((el) => sizeObserver.observe(el));
+        };
 
         if (nifti) {
           setIsSeries(true);
@@ -634,6 +637,7 @@ export default function useViewerDataLoader({
             { viewportId: viewportIds[2], type: csCore.Enums.ViewportType.STACK, element: corRef.current, defaultOptions: {} },
           ]);
           engine.resize(true, false);
+          followElementSize([axRef.current, sagRef.current, corRef.current]);
 
           const midIdx = Math.floor(imageIds.length / 2);
 
@@ -664,7 +668,8 @@ export default function useViewerDataLoader({
           hasLoadedOnceRef.current = true;
           console.log("[DICOM] first pixel painted (seed slice)");
 
-          // Swap to the full stack once the seed is on screen.
+          // Swap to the full stack once the seed is on screen. Background
+          // downloading is done per visible series (useVisibleSeriesPrefetch).
           queueMicrotask(async () => {
             if (cancelled) return;
             for (const vpId of viewportIds) {
@@ -677,7 +682,6 @@ export default function useViewerDataLoader({
                 console.warn("[DICOM] full setStack:", vpId, e?.message || e);
               }
             }
-            if (!cancelled) prefetchStack(imageIds, midIdx, () => cancelled);
           });
 
           let tg = ToolGroupManager.getToolGroup(toolGroupId);
@@ -742,6 +746,7 @@ export default function useViewerDataLoader({
             { viewportId, type: csCore.Enums.ViewportType.STACK, element: singleRef.current, defaultOptions: {} },
           ]);
           engine.resize(true, false);
+          followElementSize([singleRef.current]);
 
           const vp = engine.getViewport(viewportId);
           // Load just the first image for instant preview
@@ -758,8 +763,8 @@ export default function useViewerDataLoader({
           console.log("[DICOM] first image rendered!");
           setLoading(false);
 
-          // Load full stack in background after first image is visible,
-          // then warm the cache outward so scrolling doesn't stutter.
+          // Mount the full stack after the first image is visible. Background
+          // downloading is done per visible series (useVisibleSeriesPrefetch).
           queueMicrotask(async () => {
             if (cancelled) return;
             try {
@@ -768,7 +773,6 @@ export default function useViewerDataLoader({
               await liveVp.setStack(imageIds);
               liveVp.render();
               console.log("[DICOM] full stack mounted:", imageIds.length, "images");
-              if (!cancelled) prefetchStack(imageIds, 0, () => cancelled);
             } catch (e) {
               console.warn("[DICOM] background stack load:", e);
             }
@@ -830,6 +834,7 @@ export default function useViewerDataLoader({
 
     return () => {
       cancelled = true;
+      sizeObserver?.disconnect();
       if (syntheticMetaProvider) {
         try { csCore.metaData.removeProvider(syntheticMetaProvider); } catch {}
       }
@@ -839,9 +844,7 @@ export default function useViewerDataLoader({
         const tgId = localToolGroupId || toolGroupIdRef.current;
         if (tgId) ToolGroupManager.destroyToolGroup(tgId);
       } catch {}
-      try {
-        localEngine?.destroy();
-      } catch {}
+      destroyRenderingEngine(localEngine);
       if (renderingEngineRef.current === localEngine) {
         renderingEngineRef.current = null;
       }

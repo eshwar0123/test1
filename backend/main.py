@@ -48,6 +48,7 @@ from pathlib import Path
 from pydantic import BaseModel
 from passlib.context import CryptContext
 from storage.router import router as storage_router
+from auth.scan_access import ScanAccessMiddleware
 import os
 import jwt
 
@@ -150,6 +151,10 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 
 app.add_middleware(SecurityHeadersMiddleware)
 # ====================================================
+
+# Login check for scan / patient-data routes (see auth/scan_access.py).
+# Added before CORS so that a 401 still carries CORS headers.
+app.add_middleware(ScanAccessMiddleware)
 
 # CORS (must be added last so it runs outermost)
 app.add_middleware(

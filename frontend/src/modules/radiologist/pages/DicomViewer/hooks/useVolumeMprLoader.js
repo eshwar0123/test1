@@ -3,10 +3,12 @@
 // 3-PANE VOLUME MPR — axial / sagittal / coronal reformats of ONE series.
 //
 // Strategy: register unconditional metadata providers for imagePixelModule and
-// imagePlaneModule BEFORE calling createAndCacheVolume. This bypasses the
-// unreliable loadAndCacheImage warm-up that fails on S3 blob URLs. The volume
-// builder reads our providers, allocates the volume, and volume.load() handles
-// actual DICOM pixel loading internally via the WADO image loader.
+// imagePlaneModule BEFORE calling createAndCacheVolume, so the volume can be
+// allocated without a warm-up of every slice.
+//
+// Slices use the SAME same-origin imageIds as the stack viewer, so anything
+// already viewed or prefetched is reused instead of downloaded again. Loading
+// is progressive, middle slice first; progress is reported via onProgress.
 
 import { useEffect } from "react";
 import * as csCore from "@cornerstonejs/core";
@@ -25,10 +27,25 @@ import {
   ArrowAnnotateTool,
 } from "@cornerstonejs/tools";
 import { initCornerstoneOnce } from "./useCornerstoneInit";
+import { toSameOriginUrl } from "./useViewerDataLoader";
 import { buildImageId, waitForElementsReady } from "../utils/viewerUtils";
 import { applyProjectionToViewports } from "../dicom/utils/projectionModes";
+import {
+  GRAPHICS_LOST_MESSAGE,
+  GRAPHICS_UNAVAILABLE_MESSAGE,
+  createViewerEngine,
+  watchGraphicsLoss,
+  destroyRenderingEngine,
+  seriesVolumeId,
+  claimVolume,
+  releaseVolume,
+  dropVolumeIfUnowned,
+} from "../dicom/utils/gpuLifecycle";
 
 export const MPR_VP_IDS = ["MPR_VOL_AX", "MPR_VOL_SAG", "MPR_VOL_COR"];
+
+// How often the panes are redrawn while the volume is still streaming in.
+const STREAM_RENDER_INTERVAL_MS = 1000;
 
 const ORIENTATIONS = () => {
   const O = csCore.Enums.OrientationAxis;
@@ -53,6 +70,7 @@ export default function useVolumeMprLoader({
   viewportIdsRef,
   getProjection,
   onReady,
+  onProgress,
 }) {
   useEffect(() => {
     if (!enabled) return;
@@ -60,7 +78,37 @@ export default function useVolumeMprLoader({
     let cancelled = false;
     let localEngine = null;
     let localTgId = null;
+    let localVolume = null;
+    let localVolumeId = null;
+    let volumeToken = null;
+    let progressTimer = null;
+    let lastStreamRenderAt = 0;
+    let lastStreamRenderFrames = -1;
+    let tornDown = false;
     const registeredProviders = [];
+
+    // Shared by effect cleanup and by a lost graphics context. Order matters:
+    // stop loading, free the GPU side (actors, 3D texture, engine, WebGL
+    // contexts), then drop the volume from the Cornerstone volume cache.
+    const teardown = () => {
+      if (tornDown) return;
+      tornDown = true;
+      cancelled = true;
+      clearInterval(progressTimer);
+      onProgress?.(null);
+      // Drop this volume's queued slice requests.
+      try { localVolume?.cancelLoading(); } catch {}
+      // Clean up registered providers so they don't leak across mode switches
+      registeredProviders.forEach((p) => {
+        try { csCore.metaData.removeProvider(p); } catch {}
+      });
+      try { if (localTgId) ToolGroupManager.destroyToolGroup(localTgId); } catch {}
+      destroyRenderingEngine(localEngine, localVolume);
+      if (renderingEngineRef.current === localEngine) renderingEngineRef.current = null;
+      // Removes only the volume wrapper. Never purge the image cache here: it
+      // is shared with the stack view.
+      releaseVolume(localVolumeId, volumeToken);
+    };
 
     // Capture specific internal Cornerstone3D console.warn messages so we
     // can surface them directly in the on-screen error, instead of needing
@@ -83,6 +131,7 @@ export default function useVolumeMprLoader({
       try {
         setLoading?.(true);
         setError?.(null);
+        onProgress?.(null);
         console.log("[volMpr] 3-pane setup START", { seriesUid });
 
         await initCornerstoneOnce();
@@ -129,65 +178,14 @@ export default function useVolumeMprLoader({
           console.warn("[volMpr] cache resize failed:", cacheErr?.message);
         }
 
-        // ── Convert S3 presigned URLs → blob URLs ─────────────────────────
-        // Fetching dozens of large S3 objects in parallel chunks occasionally
-        // yields a response that's truncated/short relative to its own
-        // Content-Length (browser connection pressure, a flaky proxy hop,
-        // etc). A truncated DICOM file loses its PixelData element — which
-        // sits at the very end — producing "the pixel data is missing"
-        // downstream with no indication the raw fetch was ever the problem.
-        // Verify blob size against Content-Length and retry a couple of
-        // times before giving up on that one file.
-        const fetchBlobVerified = async (url, attempts = 3) => {
-          for (let attempt = 1; attempt <= attempts; attempt++) {
-            try {
-              const r = await fetch(url, { cache: "no-store" });
-              if (!r.ok) {
-                console.warn("[volMpr] blob fetch status:", r.status, `(attempt ${attempt}/${attempts})`);
-                continue;
-              }
-              const expected = Number(r.headers.get("content-length"));
-              const blob = await r.blob();
-              if (Number.isFinite(expected) && expected > 0 && blob.size !== expected) {
-                console.warn(
-                  `[volMpr] truncated fetch: got ${blob.size}B, expected ${expected}B (attempt ${attempt}/${attempts})`
-                );
-                continue;
-              }
-              return URL.createObjectURL(blob);
-            } catch (e) {
-              console.warn("[volMpr] blob fetch err:", e?.message, `(attempt ${attempt}/${attempts})`);
-            }
-          }
-          return null;
-        };
-
-        console.log("[volMpr] converting", series.urls.length, "URLs to blobs…");
-        const BLOB_CHUNK = 6;
-        const resolvedUrls = [];
-        for (let i = 0; i < series.urls.length && !cancelled; i += BLOB_CHUNK) {
-          const chunk = series.urls.slice(i, i + BLOB_CHUNK);
-          const results = await Promise.all(
-            chunk.map(async (url) => {
-              if (url && (url.includes("X-Amz-Signature") || url.includes("x-amz-signature"))) {
-                const blobUrl = await fetchBlobVerified(url);
-                // Fall back to the raw presigned URL (loader fetches it directly)
-                // rather than silently dropping the slice if all retries failed.
-                return blobUrl || url;
-              }
-              return url;
-            })
-          );
-          resolvedUrls.push(...results);
-        }
-        if (cancelled) return;
-        const blobCount = resolvedUrls.filter((u) => u && u.startsWith("blob:")).length;
-        console.log("[volMpr] resolved", resolvedUrls.length, "URLs,", blobCount, "blobs");
-
-        const imageIds = resolvedUrls.map(buildImageId);
+        // Same URL → imageId mapping as useViewerDataLoader, so the Cornerstone
+        // cache and the browser HTTP cache are shared with the stack view.
+        const sliceUrls = series.urls.map(toSameOriginUrl);
+        const imageIds = sliceUrls.map(buildImageId);
         if (imageIds.length < 3) {
           throw new Error("MPR needs a multi-slice series (3+ slices).");
         }
+        const midIndex = Math.floor(imageIds.length / 2);
 
         // ── Register metadata providers BEFORE volume build ───────────────
         // The streaming volume builder needs imagePixelModule AND
@@ -214,13 +212,8 @@ export default function useVolumeMprLoader({
         let realBitsAllocated = series.bitsAllocated;
         let realPixelSpacing = series.pixelSpacing;
         try {
-          // Probe the ORIGINAL S3 URL, not resolvedUrls[0] (the blob: URL
-          // the volume loader will use for this same image) — fetching and
-          // reading a blob's arrayBuffer here was the likely cause of that
-          // exact first image later showing "Image not found for imageId"
-          // when the volume loader went to actually consume it.
-          const probeUrl = series.urls[0];
-          const res = await fetch(probeUrl);
+          // Only the header is needed, so ask for the first 64 KB.
+          const res = await fetch(sliceUrls[0], { headers: { Range: "bytes=0-65535" } });
           const buf = new Uint8Array(await res.arrayBuffer());
           let ds;
           try {
@@ -357,9 +350,18 @@ export default function useVolumeMprLoader({
         toolGroupIdRef.current = tgId;
         localTgId = tgId;
 
-        const engine = new csCore.RenderingEngine(reId);
+        // Draws through the page's shared WebGL contexts; fails with a readable
+        // message when the browser has no WebGL to give.
+        const engine = createViewerEngine(reId, true);
         localEngine = engine;
         renderingEngineRef.current = engine;
+        watchGraphicsLoss(engine, () => {
+          if (cancelled) return;
+          console.error("[volMpr] WebGL context lost");
+          teardown();
+          setLoading?.(false);
+          setError?.(GRAPHICS_LOST_MESSAGE);
+        });
 
         const [oAx, oSag, oCor] = ORIENTATIONS();
         engine.setViewports([
@@ -370,79 +372,72 @@ export default function useVolumeMprLoader({
         viewportIdsRef.current = [...MPR_VP_IDS];
         engine.resize(true, false);
 
-        // ── Build volume ──────────────────────────────────────────────────
-        // A single flaky image (one blob occasionally reporting "Image not
-        // found for imageId" to Cornerstone's own internal loader, for
-        // reasons independent of anything in our own code — confirmed by
-        // eliminating every cache-purge race and probe-fetch interaction we
-        // could find) makes Cornerstone treat the ENTIRE volume as empty,
-        // not just that one slice. Since it's non-deterministic (different
-        // image fails each attempt, or none at all), retry the whole build
-        // once with a fresh set of blobs/imageIds before giving up.
-        let volume = null;
-        let volumeId = null;
-        const MAX_VOLUME_ATTEMPTS = 2;
-        for (let attempt = 1; attempt <= MAX_VOLUME_ATTEMPTS && !cancelled; attempt++) {
-          console.log(`[volMpr] building volume from ${imageIds.length} imageIds… (attempt ${attempt}/${MAX_VOLUME_ATTEMPTS})`);
-          const attemptVolumeId = `cornerstoneStreamingImageVolume:onix_mpr_${Date.now()}_${attempt}`;
-          const candidate = await csCore.volumeLoader.createAndCacheVolume(attemptVolumeId, { imageIds });
-          console.log("[volMpr] volume created, loading pixel data…");
-          await candidate.load();
-          if (cancelled) return;
-
-          // Log ground-truth geometry BEFORE any check that might throw, so
-          // we always see it even when the volume turns out to be empty.
-          try {
-            const dims = candidate.dimensions;
-            const spacing = candidate.spacing;
-            const scalarLen = candidate.voxelManager?.getCompleteScalarDataArray?.()?.length
-              ?? candidate.voxelManager?.getScalarDataLength?.();
-            const expectedLen = dims ? dims[0] * dims[1] * dims[2] : null;
-            console.log(
-              `[volMpr] DIAGNOSTIC-TEXT dims=${JSON.stringify(dims)} spacing=${JSON.stringify(spacing)} ` +
-              `rows=${rows} columns=${columns} bitsAllocated=${bitsAllocated} bitsStored=${bitsStored} ` +
-              `scalarArrayLength=${scalarLen} expectedLength(dimX*dimY*dimZ)=${expectedLen} ` +
-              `imageCount=${imageIds.length}`
-            );
-          } catch (diagErr) {
-            console.log("[volMpr] DIAGNOSTIC-TEXT failed:", diagErr?.message);
-          }
-
-          // volume.load() resolves even when every per-frame pixel insertion
-          // failed internally — it just leaves the voxel buffer at its
-          // allocated-but-empty default. That renders as a flat, textureless
-          // shape instead of throwing, so check for it explicitly.
-          let isEmpty = false;
-          try {
-            const range = candidate.voxelManager?.getRange?.();
-            if (range && range[0] === range[1]) isEmpty = true;
-          } catch { /* range check itself failing isn't fatal — treat as non-empty */ }
-
-          if (!isEmpty) {
-            volume = candidate;
-            volumeId = attemptVolumeId;
-            break;
-          }
-          console.warn(`[volMpr] attempt ${attempt} produced an empty volume; ${attempt < MAX_VOLUME_ATTEMPTS ? "retrying" : "giving up"}.`);
-          try { csCore.cache.removeVolumeLoadObject(attemptVolumeId); } catch {}
-        }
+        // ── Build volume ─────────────────────────────────────────────────────────
+        // Load the middle slice first: it supplies the auto window.
+        const midImage = await csCore.imageLoader.loadAndCacheImage(imageIds[midIndex]);
         if (cancelled) return;
-        if (!volume) {
-          throw new Error("Volume loaded but contains no pixel data (flat/empty voxel buffer).");
-        }
-        console.log("[volMpr] volume loaded ✓");
 
-        // Nothing ever sets an initial display window for the volume — the
-        // per-slice WindowCenter/WindowWidth DICOM tags aren't wired to a
-        // streaming volume the way they are for a stack viewport, so without
-        // this the volume renders using whatever default VOI Cornerstone
-        // picks, which can clip real (non-empty) pixel data to solid black
-        // for narrow-range data like 12-bit-stored MR. Prefer the series'
-        // own WindowCenter/WindowWidth; fall back to an auto window from the
-        // 1st-99th percentile of the volume's actual scalar data — plain
-        // min/max is a known-bad auto-window for MR, since a handful of
-        // bright outlier voxels (common artifacts) stretch the range enough
-        // to make real tissue render as near-black.
+        // Stable per series; only one of our volumes is kept alive at a time.
+        const volumeId = seriesVolumeId("mpr", seriesUid);
+        localVolumeId = volumeId;
+        volumeToken = claimVolume(volumeId);
+        const volume = await csCore.volumeLoader.createAndCacheVolume(volumeId, { imageIds });
+        if (cancelled) {
+          // Closed while the volume was being created: do not leave it cached.
+          dropVolumeIfUnowned(volumeId);
+          return;
+        }
+        localVolume = volume;
+
+        // Fetch order: middle slice outward (default is first-to-last).
+        const centre = (volume.imageIds.length - 1) / 2;
+        const loadOrder = volume.imageIds
+          .map((id, i) => ({ id, distance: Math.abs(i - centre) }))
+          .sort((a, b) => a.distance - b.distance)
+          .map((entry) => entry.id);
+        // Cornerstone reverses the request list before queueing it.
+        volume.getImageLoadRequests = (priority) =>
+          volume.getImageIdsRequests([...loadOrder].reverse(), priority);
+
+        // load() returns immediately; slices keep arriving and the viewports
+        // re-render as they do. Poll the counters so the user can see when the
+        // volume is still incomplete.
+        // Cornerstone would re-render all three panes every few slices while
+        // the volume streams in. Render on a 1 s throttle instead, and once
+        // more when the last slice has arrived (see reportProgress).
+        volume.autoRenderOnLoad = false;
+        volume.load();
+        const total = volume.imageIds.length;
+        const reportProgress = () => {
+          const processed = volume.framesProcessed || 0;
+          const loaded = volume.framesLoaded || 0;
+          const done = processed >= total;
+          const failed = processed - loaded;
+          const now = Date.now();
+          if (
+            !cancelled &&
+            processed !== lastStreamRenderFrames &&
+            (done || now - lastStreamRenderAt >= STREAM_RENDER_INTERVAL_MS)
+          ) {
+            lastStreamRenderFrames = processed;
+            lastStreamRenderAt = now;
+            try { engine.renderViewports(MPR_VP_IDS); } catch {}
+          }
+          if (done) {
+            clearInterval(progressTimer);
+            if (loaded === 0) {
+              onProgress?.(null);
+              setError?.("MPR could not load any slice of this series.");
+              return;
+            }
+          }
+          onProgress?.(done && failed === 0 ? null : { loaded, failed, total, done });
+        };
+        progressTimer = setInterval(reportProgress, 250);
+        reportProgress();
+
+        // Initial window: the series' own values, else the 1st-99th percentile
+        // of the middle slice (the full volume is not in memory yet).
         let voiRange = null;
         if (Number.isFinite(series.defaultWindowCenter) && Number.isFinite(series.defaultWindowWidth)) {
           const wc = series.defaultWindowCenter;
@@ -450,50 +445,37 @@ export default function useVolumeMprLoader({
           voiRange = { lower: wc - ww / 2, upper: wc + ww / 2 };
         } else {
           try {
-            // Same voxelManager API as the empty-volume check above — the
-            // imageData/vtkPointData path doesn't reliably expose scalars
-            // for a streaming volume.
-            const data = volume.voxelManager?.getCompleteScalarDataArray?.()
-              ?? volume.voxelManager?.getScalarData?.();
-            const range = volume.voxelManager?.getRange?.();
-            if (data && data.length && range && range[1] > range[0]) {
-              const [min, max] = range;
-              const BINS = 1024;
-              const scale = BINS / (max - min);
-              const hist = new Uint32Array(BINS);
-              // Sampling every voxel on a multi-million-element volume is
-              // unnecessary for a histogram — a stride keeps this fast
-              // without materially changing the percentile estimate.
-              const stride = Math.max(1, Math.floor(data.length / 2_000_000));
-              let sampled = 0;
-              for (let i = 0; i < data.length; i += stride) {
-                let bin = Math.floor((data[i] - min) * scale);
-                if (bin < 0) bin = 0; else if (bin >= BINS) bin = BINS - 1;
-                hist[bin]++;
-                sampled++;
-              }
-              const lowCut = sampled * 0.01;
-              const highCut = sampled * 0.99;
-              let cum = 0, lowerBin = 0, upperBin = BINS - 1;
-              for (let b = 0; b < BINS; b++) {
-                cum += hist[b];
-                if (cum >= lowCut) { lowerBin = b; break; }
-              }
-              cum = 0;
-              for (let b = 0; b < BINS; b++) {
-                cum += hist[b];
-                if (cum >= highCut) { upperBin = b; break; }
-              }
-              const lower = min + lowerBin / scale;
-              const upper = min + (upperBin + 1) / scale;
-              voiRange = upper > lower ? { lower, upper } : { lower: min, upper: max };
-            }
-          } catch { /* fall through — viewport keeps its own default */ }
+            const sorted = Float32Array.from(midImage.getPixelData()).sort();
+            const lower = sorted[Math.floor(sorted.length * 0.01)];
+            const upper = sorted[Math.floor(sorted.length * 0.99)];
+            if (upper > lower) voiRange = { lower, upper };
+          } catch { /* viewport keeps its own default */ }
         }
 
-        console.log("[volMpr] DIAGNOSTIC-TEXT voiRange:", JSON.stringify(voiRange));
+        // MR only (CT windows are left exactly as they were). The series window
+        // is read from ONE file's header, and for MR it can be far from what the
+        // volume holds, which shows as flat grey / near-black panes. If it does
+        // not fit the middle slice, use that slice's 1st-99th percentile.
+        if (voiRange && series.modality !== "CT") {
+          try {
+            const sorted = Float32Array.from(midImage.getPixelData()).sort();
+            const p1 = sorted[Math.floor(sorted.length * 0.01)];
+            const p99 = sorted[Math.floor(sorted.length * 0.99)];
+            const dataSpan = p99 - p1;
+            const windowSpan = voiRange.upper - voiRange.lower;
+            const misses = voiRange.upper <= p1 || voiRange.lower >= p99;
+            const tooWide = windowSpan > 5 * dataSpan;
+            const replace = dataSpan > 0 && (misses || tooWide);
+            console.log("[volMpr] window check", {
+              modality: series.modality, seriesWindow: voiRange, p1, p99,
+              min: sorted[0], max: sorted[sorted.length - 1], replaced: replace,
+            });
+            if (replace) voiRange = { lower: p1, upper: p99 };
+          } catch { /* keep the series window */ }
+        }
 
         for (const vpId of MPR_VP_IDS) {
+          if (cancelled) return;
           const vp = engine.getViewport(vpId);
           await vp.setVolumes([{ volumeId }]);
           // resetCamera() can reset VOI back to its own auto default, so it
@@ -501,11 +483,8 @@ export default function useVolumeMprLoader({
           // silently clobbers the voiRange set right after it.
           vp.resetCamera?.();
           if (voiRange) { try { vp.setProperties({ voiRange }, volumeId); } catch {} }
-          try {
-            const cam = vp.getCamera?.();
-            console.log(`[volMpr] DIAGNOSTIC ${vpId} camera:`, cam);
-          } catch {}
         }
+        if (cancelled) return;
         engine.renderViewports(MPR_VP_IDS);
 
         // ── Tool group ────────────────────────────────────────────────────
@@ -550,6 +529,11 @@ export default function useVolumeMprLoader({
         // Fold any captured internal warnings into the on-screen message so
         // the actual cause (cache eviction, missing image, truncated fetch)
         // is visible without needing to open DevTools at all.
+        if (e?.message === GRAPHICS_UNAVAILABLE_MESSAGE || e?.message === GRAPHICS_LOST_MESSAGE) {
+          setError?.(e.message);
+          setLoading?.(false);
+          return;
+        }
         const uniqueWarnings = [...new Set(capturedWarnings)];
         const suffix = uniqueWarnings.length
           ? ` [DIAG: ${uniqueWarnings.length} internal warning(s) — ${uniqueWarnings.slice(0, 2).join(" | ")}]`
@@ -563,24 +547,6 @@ export default function useVolumeMprLoader({
 
     run();
 
-    return () => {
-      cancelled = true;
-      // Clean up registered providers so they don't leak across mode switches
-      registeredProviders.forEach((p) => {
-        try { csCore.metaData.removeProvider(p); } catch {}
-      });
-      try { if (localTgId) ToolGroupManager.destroyToolGroup(localTgId); } catch {}
-      try { localEngine?.destroy(); } catch {}
-      if (renderingEngineRef.current === localEngine) renderingEngineRef.current = null;
-      // NOT purging the cache here anymore: run() above isn't awaited, so
-      // this cleanup can fire while a previous run's volume.load() is still
-      // mid-flight (the effect deps changing, or the hosting component just
-      // re-rendering, is enough to trigger it). Purging then wipes out the
-      // very images that in-flight load just fetched, before it gets to use
-      // them — this matched the console's own internal warning verbatim:
-      // "The image was purged from the cache before it completed loading."
-      // The purge-at-start of run() already keeps the cache from growing
-      // unbounded across series switches; that's sufficient.
-    };
+    return teardown;
   }, [enabled, seriesUid]); // eslint-disable-line react-hooks/exhaustive-deps
 }

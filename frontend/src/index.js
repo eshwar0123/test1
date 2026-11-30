@@ -9,6 +9,9 @@ import "core-js";
 import App from "./App";
 import store from "./store";
 import { UserProvider } from "./context/UserContext";
+import { installScanAuthCookie } from "./utils/scanAuthCookie";
+
+installScanAuthCookie();
 
 /* ---------------- GOOGLE CLIENT ID ---------------- */
 const GOOGLE_CLIENT_ID =

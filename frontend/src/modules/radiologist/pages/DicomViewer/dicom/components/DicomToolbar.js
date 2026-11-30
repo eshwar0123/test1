@@ -47,6 +47,7 @@ export default function DicomToolbar({
   activateCornerstoneDicomTool,
   rotateCornerstoneDicom,
   saveSelectedViewportAsPng,
+  showSaveImage = true,
   saveNotice,
   onMeasureActivate,
   // new
@@ -86,7 +87,8 @@ export default function DicomToolbar({
   const [isMobile, setIsMobile] = useState(
     () => typeof window !== "undefined" && !!window.matchMedia?.("(max-width: 768px)").matches
   );
-  const [toolsOpen, setToolsOpen] = useState(true);
+  // Phones open with the tools folded away so the image gets the screen; the arrow shows them.
+  const [toolsOpen, setToolsOpen] = useState(!isMobile);
   useEffect(() => {
     const mq = window.matchMedia?.("(max-width: 768px)");
     if (!mq) return undefined;
@@ -782,6 +784,7 @@ export default function DicomToolbar({
         <div className="vtb-sep" />
 
         {/* ── Capture & Rotation ───────────────────────────── */}
+        {showSaveImage && (
         <div style={toolItemStyle}>
           <button className="vtb-btn" onClick={saveSelectedViewportAsPng}
             title="Save selected view as PNG" aria-label="Save selected view as PNG"
@@ -795,6 +798,7 @@ export default function DicomToolbar({
           </button>
           <span style={toolLabelStyle}>Capture</span>
         </div>
+        )}
 
         <div style={toolItemStyle}>
           <button className="vtb-btn" onClick={() => rotateCornerstoneDicom(-90)}

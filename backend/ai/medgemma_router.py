@@ -24,7 +24,7 @@ load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env
 
 logger       = logging.getLogger(__name__)
 router       = APIRouter(prefix="/ai", tags=["AI - MedGemma Vision"])
-MEDGEMMA_URL = os.getenv("MEDGEMMA_URL", "http://100.88.115.54:11437")
+MEDGEMMA_URL = os.getenv("MEDGEMMA_URL", "")
 BATCH_SIZE   = 5
 SLICE_H      = 224
 

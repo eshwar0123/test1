@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useRef, useCallback, useEffect } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import './repository_1.css';
+import { prefetchWorklist, pickCases } from './DicomViewer/services/prefetchWorklist';
 import { storeFile } from './fileStore';
 import { generateThumbnail } from './thumbnailGenerator';
 
@@ -603,6 +604,18 @@ export default function Repository1() {
   const [uploadLoading, setUploadLoading] = useState(false);
 
   const [cases, setCases] = useState([]);
+
+  // Warm the browser cache for the next pending cases while on the worklist.
+  // Keyed on which cases would be fetched, so thumbnail updates don't restart it.
+  const casesRef = useRef(cases);
+  casesRef.current = cases;
+  const prefetchKey = pickCases(cases).map((c) => c.id).join('|');
+  useEffect(() => {
+    if (!prefetchKey) return undefined;
+    const controller = new AbortController();
+    const timer = setTimeout(() => prefetchWorklist(casesRef.current, controller.signal), 3000);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [prefetchKey]);
 
   // Local hydration map: backend stores case metadata but not the bundled dataset
   // file URLs/seriesFiles for sample cases, so we look those up here by case_id.

@@ -416,5 +416,8 @@ def _process_case(client_folder: str, case_folder: str, s3_prefix: str, keys: Li
                         status="processed", case_id=case_id, org_id=org.get("org_id"),
                         file_count=len(image_entries))
         print(f"[s3-ingest] processed {case_id} from {s3_prefix} ({len(image_entries)} image files)")
+        # Build the series list now, so the first viewer open doesn't have to.
+        from radiologist.manifest_jobs import queue_manifest
+        queue_manifest(case_s3_key)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

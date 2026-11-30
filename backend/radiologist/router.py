@@ -1908,7 +1908,7 @@ load_dotenv(AI_ENV_PATH, override=True)
 HF_VISION_MODEL = os.getenv("HF_VISION_MODEL", "google/gemma-3-27b-it")
 LLAVA_RAD_URL = os.getenv("LLAVA_RAD_URL", "http://100.88.115.54:11436")
 CTCLIP_URL = os.getenv("CTCLIP_URL", "http://100.88.115.54:11435")
-MEDGEMMA_URL = os.getenv("MEDGEMMA_URL", "http://100.88.115.54:11437")
+MEDGEMMA_URL = os.getenv("MEDGEMMA_URL", "")
 
 class AIAnalyzeIn(BaseModel):
     image_base64: str = Field(..., description="Base64-encoded PNG image from viewport")
@@ -2701,7 +2701,7 @@ async def medsam_segment(req: MedSAMRequest):
     if box[2] - box[0] < 2 or box[3] - box[1] < 2:
         raise HTTPException(status_code=400, detail="Bounding box too small")
 
-    medsam_url = os.environ.get("MEDSAM2_URL", "http://100.88.115.54:7860").rstrip("/")
+    medsam_url = os.environ.get("MEDSAM2_URL", "").rstrip("/")
     payload = {
         "image": req.image,
         "box": box,
@@ -2742,7 +2742,7 @@ async def medsam_segment(req: MedSAMRequest):
 @router.get("/medsam/health")
 async def medsam_health():
     """Check if MedSAM server is running."""
-    medsam_url = os.environ.get("MEDSAM2_URL", "http://100.88.115.54:7860")
+    medsam_url = os.environ.get("MEDSAM2_URL", "")
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.get(f"{medsam_url}/health")

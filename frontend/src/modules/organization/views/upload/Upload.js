@@ -173,6 +173,108 @@ function matchExcelToFiles(rows, files) {
 }
 
 /* -----------------------------------------------------------
+ * Chunked upload  (large studies — thousands of slices)
+ * ---------------------------------------------------------
+ * Image files go to /uploads/bulk-chunk in small batches and are staged
+ * on the server under a session id; /uploads/bulk-submit then finalises
+ * the cases from the staged files.
+ * --------------------------------------------------------- */
+const CHUNK_MAX_FILES  = 200;                 // files per request
+const CHUNK_MAX_BYTES  = 64 * 1024 * 1024;    // ~64 MB per request
+const CHUNK_PARALLEL   = 3;                   // requests in flight at once
+const CHUNK_RETRIES    = 3;                   // extra attempts per batch
+
+const newSessionId = () =>
+  (typeof crypto !== "undefined" && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+        const r = (Math.random() * 16) | 0;
+        return (c === "x" ? r : (r & 0x3) | 0x8).toString(16);
+      });
+
+// Maps each row's matched File objects to unique upload names.
+// Returns { nameToFile: Map<name, File>, namesPerRow: string[][] }.
+function assignUploadNames(rows) {
+  const nameToFile = new Map();
+  const fileToName = new Map();
+  const taken = new Set();              // lower-cased, server disk may be case-insensitive
+  const nameFor = (f) => {
+    const known = fileToName.get(f);
+    if (known) return known;
+    let name = f.name;
+    if (taken.has(name.toLowerCase())) {
+      const parents = (f.webkitRelativePath || "").split("/").slice(0, -1)
+        .map((p) => p.replace(/[^\w.-]+/g, "_")).filter(Boolean);
+      // widen the folder prefix until the name is unique, then fall back to a counter
+      for (let depth = 1; depth <= parents.length && taken.has(name.toLowerCase()); depth++) {
+        name = `${parents.slice(-depth).join("_")}__${f.name}`;
+      }
+      for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${n}__${f.name}`;
+    }
+    taken.add(name.toLowerCase());
+    nameToFile.set(name, f);
+    fileToName.set(f, name);
+    return name;
+  };
+  const namesPerRow = rows.map((r) =>
+    (r._matchedFileObjs && r._matchedFileObjs.length)
+      ? r._matchedFileObjs.map(nameFor)
+      : (r.matched_files || []));
+  return { nameToFile, namesPerRow };
+}
+
+// entries: [{ name, file }]. onProgress gets a 0..1 fraction of bytes sent.
+async function uploadFilesInChunks(sessionId, entries, onProgress) {
+  const batches = [];
+  let cur = [], curBytes = 0;
+  for (const e of entries) {
+    if (cur.length && (cur.length >= CHUNK_MAX_FILES || curBytes + e.file.size > CHUNK_MAX_BYTES)) {
+      batches.push(cur); cur = []; curBytes = 0;
+    }
+    cur.push(e); curBytes += e.file.size;
+  }
+  if (cur.length) batches.push(cur);
+
+  const totalBytes = entries.reduce((s, e) => s + e.file.size, 0) || 1;
+  let sentBytes = 0, next = 0, failed = null;
+
+  const sendBatch = async (batch) => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const fd = new FormData();
+        fd.append("session_id", sessionId);
+        batch.forEach((e) => fd.append("files", e.file, e.name));
+        const d = await api("/organization/uploads/bulk-chunk", { method: "POST", body: fd });
+        if (d.saved !== batch.length) {
+          throw new Error(`server stored ${d.saved} of ${batch.length} files`);
+        }
+        return;
+      } catch (err) {
+        // 4xx (bad token, rejected request) will not succeed on retry
+        const clientError = /^4\d\d /.test(String(err.message || ""));
+        if (clientError || attempt >= CHUNK_RETRIES) throw err;
+        await new Promise((res) => setTimeout(res, 1500 * (attempt + 1)));
+      }
+    }
+  };
+
+  const worker = async () => {
+    while (!failed && next < batches.length) {
+      const batch = batches[next++];
+      try {
+        await sendBatch(batch);
+        sentBytes += batch.reduce((s, e) => s + e.file.size, 0);
+        onProgress?.(sentBytes / totalBytes);
+      } catch (err) {
+        failed = failed || err;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(CHUNK_PARALLEL, batches.length) }, worker));
+  if (failed) throw failed;
+}
+
+/* -----------------------------------------------------------
  * Excel parsing
  * --------------------------------------------------------- */
 const HEADER_ALIASES = {
@@ -638,16 +740,16 @@ export default function Upload() {
     }
 
     setBulkSubmitting(true);
-    setProgress(10);
+    setProgress(5);
 
-    // Flatten all uniquely matched files across cases (one file may belong to only one case).
-    const uniqueFiles = new Map();
-    previewRows.forEach((r) => (r._matchedFileObjs || []).forEach((f) => {
-      if (!uniqueFiles.has(f.name)) uniqueFiles.set(f.name, f);
-    }));
+    // Give every matched file a unique upload name. A multi-series study often
+    // repeats the same file name in each series folder (SE1/IM0001, SE2/IM0001…);
+    // those get their folder path as a prefix so no slice overwrites another.
+    const { nameToFile, namesPerRow } = assignUploadNames(previewRows);
+    const allFiles = Array.from(nameToFile, ([name, file]) => ({ name, file }));
 
     // JSON payload the backend expects
-    const cases = previewRows.map((r) => ({
+    const cases = previewRows.map((r, i) => ({
       subject_id:    r.subject_id,
       patient_name:  r.patient_name || null,
       age:           r.age ? Number(r.age) : null,
@@ -659,19 +761,32 @@ export default function Upload() {
       referring_doctor: r.referring_doctor || null,
       history:       r.history || null,
       file_name:     r.file_name || null,
-      matched_files: r.matched_files || [],
+      matched_files: namesPerRow[i],
     }));
 
     try {
+      // 1. Send the image files in small batches. A CT with thousands of
+      //    slices is far too big for one request, so each batch is staged
+      //    on the server under this session id.
+      let sessionId = null;
+      if (allFiles.length > 0) {
+        sessionId = newSessionId();
+        await uploadFilesInChunks(sessionId, allFiles, (frac) =>
+          setProgress(5 + Math.round(frac * 85)));
+      }
+
+      // 2. Finalise: case metadata + Excel + history attachments.
       const fd = new FormData();
-      fd.append("cases", JSON.stringify(cases));
+      // Sent as a file part: with thousands of file names the JSON can
+      // exceed the size limit servers apply to plain form fields.
+      fd.append("cases", new Blob([JSON.stringify(cases)], { type: "application/json" }), "cases.json");
+      if (sessionId) fd.append("session_id", sessionId);
       if (excelFile) fd.append("excel", excelFile, excelFile.name);
-      for (const f of uniqueFiles.values()) fd.append("files", f, f.name);
       previewRows.forEach((r, i) => {
         if (r._historyFileObj) fd.append(`history_file_${i}`, r._historyFileObj, r._historyFileObj.name);
       });
 
-      setProgress(45);
+      setProgress(95);
       const d = await api("/organization/uploads/bulk-submit", { method: "POST", body: fd });
       setProgress(100);
       if (d.history_errors && d.history_errors.length) {

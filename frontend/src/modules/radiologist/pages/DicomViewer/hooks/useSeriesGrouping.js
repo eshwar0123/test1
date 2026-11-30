@@ -31,10 +31,12 @@
 
 import { useEffect, useRef, useState } from "react";
 import dicomParser from "dicom-parser";
+import { addPhaseLabels } from "../utils/phaseLabels";
+import { orderInstances, bValueFromSequenceName } from "../utils/sliceOrder";
 
 /* ─── Cache version. Bump this whenever the series shape changes so stale
        backend caches (old grouping logic) are ignored and re-parsed. ─── */
-const CACHE_VERSION = 4;
+const CACHE_VERSION = 7;
 
 /* ─── Derived-frame policy ───────────────────────────────────
    "drop"  → remove DERIVED instances from a series that also has ORIGINALs
@@ -50,6 +52,23 @@ const inflight = new Map();      // caseId -> Promise so concurrent mounts share
 /* ─── Backend cache (shared across all users) ──────────────── */
 const BACKEND_CACHE_BASE = "/api/radiology/series-cache";
 
+/* ─── Completeness checks ────────────────────────────────────
+   A cached grouping is only trusted when it was built with no read failures
+   AND it covers every file the study has now. Otherwise a grouping made
+   during a partial upload or a flaky network would hide slices forever. */
+const filePath = (url) => {
+  try { return decodeURIComponent(new URL(url, "http://x").pathname); }
+  catch { return String(url).split("?")[0]; }
+};
+const baseName = (url) => filePath(url).split("/").pop();
+
+const coversAll = (entry, seriesFiles, keyOf) => {
+  if (!entry || entry.unreadable !== 0 || !Array.isArray(entry.files)) return false;
+  if (entry.files.length < seriesFiles.length) return false;
+  const have = new Set(entry.files);
+  return seriesFiles.every((u) => have.has(keyOf(u)));
+};
+
 async function loadSeriesCacheFromBackend(caseId) {
   try {
     const res = await fetch(`${BACKEND_CACHE_BASE}/${encodeURIComponent(caseId)}`);
@@ -58,7 +77,7 @@ async function loadSeriesCacheFromBackend(caseId) {
     const obj = await res.json();
     // Ignore caches written by an older grouping version.
     if (!obj || obj.v !== CACHE_VERSION || !Array.isArray(obj.series)) return null;
-    return { series: obj.series, parsedAt: obj.parsedAt || Date.now() };
+    return { series: obj.series, files: obj.files, unreadable: obj.unreadable, nonImage: obj.nonImage };
   } catch { return null; }
 }
 
@@ -67,7 +86,7 @@ async function saveSeriesCacheToBackend(caseId, data) {
     await fetch(`${BACKEND_CACHE_BASE}/${encodeURIComponent(caseId)}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ v: CACHE_VERSION, parsedAt: data.parsedAt || Date.now(), series: data.series }),
+      body: JSON.stringify({ v: CACHE_VERSION, parsedAt: Date.now(), ...data }),
     });
   } catch (e) {
     console.warn("[useSeriesGrouping] backend save failed:", e && e.message || e);
@@ -91,7 +110,7 @@ async function saveSeriesCacheToBackend(caseId, data) {
    ═══════════════════════════════════════════════════════════════════════ */
 const MANIFEST_BASE = "/api/radiology/study";
 
-async function loadManifestFromServer(caseId) {
+async function loadManifestFromServer(caseId, seriesFiles) {
   if (!caseId || caseId.startsWith("__files_")) return null;
   try {
     const res = await fetch(`${MANIFEST_BASE}/${encodeURIComponent(caseId)}/manifest`);
@@ -99,11 +118,16 @@ async function loadManifestFromServer(caseId) {
     const obj = await res.json();
     if (!obj || obj.v !== CACHE_VERSION || !Array.isArray(obj.series)) return null;
     if (obj.series.length === 0) return null;
+    // The manifest lists local-disk files, so compare by file name.
+    if (!coversAll(obj, seriesFiles, baseName)) {
+      console.warn("[useSeriesGrouping] server manifest does not cover every file — parsing headers instead");
+      return null;
+    }
     console.log(
       "[useSeriesGrouping] server manifest hit —",
       obj.series.length, "series, no client-side header parsing needed"
     );
-    return obj.series;
+    return obj;
   } catch { return null; }
 }
 
@@ -145,6 +169,16 @@ const TAGS = {
   bitsStored:              "x00280101",
   highBit:                 "x00280102",
   pixelRepresentation:     "x00280103",
+  seriesTime:              "x00080031",
+  acquisitionTime:         "x00080032",
+  contrastAgent:           "x00180010",
+  contrastStartTime:       "x00181042",
+  temporalPosition:        "x00200100",
+  echoTime:                "x00180081",
+  sequenceName:            "x00180024",
+  diffusionBValue:         "x00189087",
+  siemensBValue:           "x0019100c",
+  siemensCreator:          "x00190010",
 };
 
 const readString = (ds, tag) => {
@@ -214,10 +248,24 @@ const SCOUT_RE = /scout|localizer|survey|tracker|topogram|\bloc\b/i;
 const isScoutDescription = (desc) => !!desc && SCOUT_RE.test(desc);
 
 /* ─── Fetch + parse a single file's header ─────────────────── */
-const fetchRange = async (url, bytes) => {
-  const res = await fetch(url, { headers: { Range: `bytes=0-${bytes - 1}` } });
-  if (!res.ok && res.status !== 206) throw new Error(`HTTP ${res.status}`);
-  return new Uint8Array(await res.arrayBuffer());
+const FETCH_ATTEMPTS = 3;
+
+/* Retries network errors, throttling and server errors. A dropped request
+   must never silently turn into a missing slice. */
+const fetchBytes = async (url, bytes) => {
+  let lastError;
+  for (let attempt = 0; attempt < FETCH_ATTEMPTS; attempt++) {
+    if (attempt) await new Promise((r) => setTimeout(r, 500 * attempt));
+    try {
+      const res = await fetch(url, bytes ? { headers: { Range: `bytes=0-${bytes - 1}` } } : undefined);
+      if (res.ok) return new Uint8Array(await res.arrayBuffer());
+      lastError = new Error(`HTTP ${res.status}`);
+      if (res.status < 500 && res.status !== 429 && res.status !== 408) break;
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  throw lastError;
 };
 
 const tryParse = (byteArray) => {
@@ -234,27 +282,43 @@ const tryParse = (byteArray) => {
   }
 };
 
-const parseHeader = async (url) => {
+/* A truncated read yields a partial dataset, not an error. Accept it only if
+   it reached Rows (0028,0010), which comes after every tag used to group and
+   order slices. */
+const isHeaderComplete = (ds) =>
+  !!ds &&
+  !!readString(ds, TAGS.seriesInstanceUID) &&
+  (!!ds.elements[TAGS.rows] || isNonImageSopClass(readString(ds, TAGS.sopClassUID)));
+
+/* b-value: standard (0018,9087), else Siemens private (0019,100C), else the
+   SequenceName. */
+const readBValue = (ds) => {
+  const element = ds.elements[TAGS.diffusionBValue];
+  if (element) {
+    // FD: 8 binary bytes. Some writers store text instead.
+    const v = element.length === 8 && element.vr !== "DS"
+      ? ds.double(TAGS.diffusionBValue)
+      : readNumber(ds, TAGS.diffusionBValue);
+    if (Number.isFinite(v)) return v;
+  }
+  if (/SIEMENS/i.test(readString(ds, TAGS.siemensCreator) || "")) {
+    const v = readNumber(ds, TAGS.siemensBValue);
+    if (v != null) return v;
+  }
+  return bValueFromSequenceName(readString(ds, TAGS.sequenceName));
+};
+
+export const parseHeader = async (url) => {
   /* PERF: escalating range. Small read first; only files that genuinely need
-     more (large private blocks) pay for a second, bigger request. The old code
-     fell back to downloading the ENTIRE file on any range hiccup. */
+     more (large private blocks) pay for a bigger request. 0 = whole file. */
   let ds = null;
-  try {
-    ds = tryParse(await fetchRange(url, HEADER_RANGE_BYTES));
-  } catch { /* fall through to escalation */ }
-
-  if (!ds) {
-    try {
-      ds = tryParse(await fetchRange(url, HEADER_RANGE_ESCALATED));
-    } catch { /* fall through to full fetch */ }
+  for (const bytes of [HEADER_RANGE_BYTES, HEADER_RANGE_ESCALATED, 0]) {
+    ds = tryParse(await fetchBytes(url, bytes));
+    if (isHeaderComplete(ds)) break;
   }
-
-  if (!ds) {
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    ds = tryParse(new Uint8Array(await res.arrayBuffer()));
+  if (!ds || !readString(ds, TAGS.seriesInstanceUID)) {
+    throw new Error("no readable DICOM header");
   }
-  if (!ds) throw new Error("dicom-parser returned no dataSet");
 
   const iop = readFloatArray(ds, TAGS.imageOrientationPatient);
 
@@ -283,31 +347,50 @@ const parseHeader = async (url) => {
     bitsStored:              readNumber(ds, TAGS.bitsStored),
     highBit:                 readNumber(ds, TAGS.highBit),
     pixelRepresentation:     readNumber(ds, TAGS.pixelRepresentation),
+    acquisitionTime:         readString(ds, TAGS.acquisitionTime) || readString(ds, TAGS.seriesTime),
+    contrastAgent:           readString(ds, TAGS.contrastAgent),
+    contrastStartTime:       readString(ds, TAGS.contrastStartTime),
+    temporalPosition:        readNumber(ds, TAGS.temporalPosition),
+    echoTime:                readNumber(ds, TAGS.echoTime),
+    bValue:                  readBValue(ds),
     plane:              detectPlaneFromIop(iop),
   };
 };
 
-/* ─── Run parseHeader over urls in throttled chunks ────────── */
-const parseAllInChunks = async (urls, onProgress) => {
+/* ─── Run parseHeader over urls, several at a time ─── */
+/* A pool, not fixed chunks: one slow file no longer holds up the other 23. The
+   browser itself still limits connections per host (about 6 over HTTP/1.1). */
+const PARTIAL_EVERY_MS = 1500;
+const parseAllInChunks = async (urls, onProgress, onPartial) => {
   const out = new Array(urls.length);
+  let next = 0;
   let done = 0;
-  for (let i = 0; i < urls.length; i += PARSE_CHUNK_SIZE) {
-    const slice = urls.slice(i, i + PARSE_CHUNK_SIZE);
-    const results = await Promise.all(
-      slice.map(async (url) => {
-        try { return await parseHeader(url); }
-        catch (e) {
-          console.warn("[useSeriesGrouping] parseHeader failed:", url, "→", e?.message || e);
-          return { url, _parseError: true };
-        }
+  let published = 0;
+  const worker = async () => {
+    while (next < urls.length) {
+      const i = next++;
+      try { out[i] = await parseHeader(urls[i]); }
+      catch (e) {
+        console.warn("[useSeriesGrouping] parseHeader failed:", urls[i], "→", e?.message || e);
+        out[i] = { url: urls[i], _parseError: true };
+      }
+      done++;
+      onProgress?.(done, urls.length);
+      if (onPartial && done < urls.length && Date.now() - published > PARTIAL_EVERY_MS) {
+        published = Date.now();
+        onPartial(groupBySeries(out.filter(Boolean), { quiet: true }));
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: PARSE_CHUNK_SIZE }, worker));
+  // Second pass, a few at a time, for anything the burst above lost.
+  const failed = out.map((p, i) => (p._parseError ? i : -1)).filter((i) => i >= 0);
+  for (let i = 0; i < failed.length; i += 4) {
+    await Promise.all(
+      failed.slice(i, i + 4).map(async (idx) => {
+        try { out[idx] = await parseHeader(urls[idx]); } catch { /* stays failed */ }
       })
     );
-    for (let j = 0; j < results.length; j++) out[i + j] = results[j];
-    done += results.length;
-    onProgress?.(done, urls.length);
-    /* PERF: dropped the per-chunk `setTimeout(0)`. With 38 chunks that added
-       38 macrotask hops on top of the network time for no benefit — the
-       awaits above already yield to the event loop. */
   }
   return out;
 };
@@ -331,31 +414,15 @@ const seriesMetaFrom = (p) => ({
   bitsStored:              p.bitsStored,
   highBit:                 p.highBit,
   pixelRepresentation:     p.pixelRepresentation,
+  contrastAgent:           p.contrastAgent,
+  contrastStartTime:       p.contrastStartTime,
+  temporalPosition:        p.temporalPosition,
 });
 
-/* ─── Sort instances by patient position along the slice normal ─── */
-const sortByPosition = (instances) => {
-  const iop = instances.find((i) => i.iop && i.iop.length >= 6)?.iop;
-  let normal = null;
-  if (iop) {
-    const [rx, ry, rz, cx, cy, cz] = iop;
-    normal = [ry * cz - rz * cy, rz * cx - rx * cz, rx * cy - ry * cx];
-  }
-  instances.sort((a, b) => {
-    if (normal && a.ipp && b.ipp) {
-      const da = a.ipp[0] * normal[0] + a.ipp[1] * normal[1] + a.ipp[2] * normal[2];
-      const db = b.ipp[0] * normal[0] + b.ipp[1] * normal[1] + b.ipp[2] * normal[2];
-      if (da !== db) return da - db;
-    }
-    const an = a.instanceNumber ?? Infinity;
-    const bn = b.instanceNumber ?? Infinity;
-    if (an !== bn) return an - bn;
-    return String(a.url).localeCompare(String(b.url), undefined, { numeric: true });
-  });
-};
-
 /* ─── Group parsed entries into renderable image series ────── */
-const groupBySeries = (parsed) => {
+export const groupBySeries = (parsed, { quiet = false } = {}) => {
+  const log = quiet ? () => {} : console.log;
+  const warn = quiet ? () => {} : console.warn;
   const imageGroups = new Map();
   const nonImageGroups = new Map();
   const orphans = [];
@@ -383,7 +450,7 @@ const groupBySeries = (parsed) => {
     if (kind === "orphan") { orphans.push(p); continue; }
 
     if (p.numberOfFrames && p.numberOfFrames > 1 && !multiFrameWarned) {
-      console.warn(
+      warn(
         "[useSeriesGrouping] multi-frame instance detected (NumberOfFrames>1). " +
         "Counts treat each file as one image; enhanced/multi-frame objects need per-frame imageIds."
       );
@@ -407,12 +474,19 @@ const groupBySeries = (parsed) => {
       url: p.url,
       instanceNumber: p.instanceNumber,
       imageType: p.imageType,
+      acquisitionTime: p.acquisitionTime,
       ipp: p.imagePositionPatient,
       iop: p.imageOrientationPatient,
+      bValue: p.bValue,
+      temporalPosition: p.temporalPosition,
+      echoTime: p.echoTime,
     });
 
     // Backfill series-level metadata from whichever instance has it.
-    if (g.seriesNumber == null && p.seriesNumber != null) g.seriesNumber = p.seriesNumber;
+    // Mixed SeriesNumbers under one SeriesInstanceUID: label with the lowest.
+    if (p.seriesNumber != null && (g.seriesNumber == null || p.seriesNumber < g.seriesNumber)) {
+      g.seriesNumber = p.seriesNumber;
+    }
     if (!g.seriesDescription && p.seriesDescription) g.seriesDescription = p.seriesDescription;
     if (!g.modality && p.modality) g.modality = p.modality;
     if (g.windowCenter == null && p.windowCenter != null) g.windowCenter = p.windowCenter;
@@ -439,7 +513,7 @@ const groupBySeries = (parsed) => {
       droppedDerived = derived.length;
     }
 
-    sortByPosition(g.instances);
+    orderInstances(g.instances);
 
     // ImageType histogram for transparency in the console.
     const hist = {};
@@ -447,7 +521,7 @@ const groupBySeries = (parsed) => {
       const k = i.imageType || "(none)";
       hist[k] = (hist[k] || 0) + 1;
     }
-    console.log(
+    log(
       `[useSeriesGrouping] SE ${g.seriesNumber ?? "?"} "${g.seriesDescription || "?"}": ` +
       `parsed=${total} dropped_derived=${droppedDerived} dropped_dup=${g._dupCount} ` +
       `→ final=${g.instances.length} | ImageType ${JSON.stringify(hist)}`
@@ -460,10 +534,10 @@ const groupBySeries = (parsed) => {
     const desc = Array.from(nonImageGroups.values()).map(
       (g) => `SE ${g.seriesNumber ?? "?"} "${g.seriesDescription || "?"}" [${g.sopClassUID}] x${g.instances.length}`
     );
-    console.log("[useSeriesGrouping] excluded non-image objects:", desc.join("; "));
+    log("[useSeriesGrouping] excluded non-image objects:", desc.join("; "));
   }
   if (orphans.length) {
-    console.warn(
+    warn(
       `[useSeriesGrouping] excluded ${orphans.length} unparsed/headerless file(s):`,
       orphans.map((o) => o.url).slice(0, 10)
     );
@@ -493,6 +567,7 @@ const groupBySeries = (parsed) => {
     urls:                g.instances.map((i) => i.url),
     // Geometry for cross-reference sync, linked crosshair, and MPR.
     positions:           g.instances.map((i) => (Array.isArray(i.ipp) ? i.ipp : null)),
+    bValues:             g.instances.map((i) => i.bValue ?? null),
     iop:                 g.imageOrientationPatient || null,
     frameOfReferenceUID: g.frameOfReferenceUID || null,
     pixelSpacing:        g.pixelSpacing || null,
@@ -502,108 +577,230 @@ const groupBySeries = (parsed) => {
     pixelRepresentation: g.pixelRepresentation ?? null,
     isScout:             isScoutDescription(g.seriesDescription),
     isImageSeries:       true,
+    droppedDerived:      g._droppedDerived || 0,
+    acquisitionTime:     g.instances.map((i) => i.acquisitionTime).filter(Boolean).sort()[0] || null,
+    contrastAgent:       g.contrastAgent || null,
+    contrastStartTime:   g.contrastStartTime || null,
+    temporalPosition:    g.temporalPosition ?? null,
   }));
 
-  console.log(
+  log(
     "[useSeriesGrouping] grouped",
     parsed.length, "files →",
     finalShape.length, "image series:",
     finalShape.map((s) => `${s.seriesNumber ?? "?"}:${s.seriesDescription}(${s.instanceCount})`).join(", ")
   );
 
+  // Reports, presentation states etc. are not series, but say how many there were.
+  finalShape.nonImage = Array.from(nonImageGroups.values()).reduce((n, g) => n + g.instances.length, 0);
   return finalShape;
 };
 
+/* ─── Server manifest for S3 studies (built when the study arrives) ─── */
+const S3_MANIFEST_URL = "/api/radiology/series-manifest";
+const MANIFEST_WAIT_MS = 8000; // how long to wait for a build before reading headers here
+const MANIFEST_POLL_MS = 700;
+
+/** "uploads/dicom/CASE/x.dcm" from a presigned S3 URL, else null. */
+export const storageKeyOf = (url) => {
+  if (!/[?&]x-amz-signature=/i.test(String(url))) return null;
+  const path = filePath(url);
+  const at = path.indexOf("/uploads/");
+  return at >= 0 ? path.slice(at + 1) : null;
+};
+
+const commonFolder = (keys) => {
+  let folder = keys[0].slice(0, keys[0].lastIndexOf("/") + 1);
+  for (const key of keys) {
+    while (folder && !key.startsWith(folder)) {
+      folder = folder.slice(0, folder.lastIndexOf("/", folder.length - 2) + 1);
+    }
+  }
+  return folder;
+};
+
+/** Storage key from any URL of a stored file (presigned or /radiology/file/). */
+const keyFromAnyUrl = (url) => {
+  const path = filePath(url);
+  const at = path.indexOf("/uploads/");
+  return at >= 0 ? path.slice(at + 1) : null;
+};
+
+/** Manifest -> the same series objects groupBySeries() returns, or null when it
+    does not match exactly the files this viewer was given. */
+export const seriesFromManifest = (manifest, seriesFiles, keyOf = storageKeyOf) => {
+  const urlByKey = new Map(seriesFiles.map((u) => [keyOf(u), u]));
+  const known = new Set(manifest.files || []);
+  if (![...urlByKey.keys()].every((k) => known.has(k))) return null;
+  const series = [];
+  for (const s of manifest.series || []) {
+    const urls = s.keys.map((k) => urlByKey.get(k));
+    if (urls.some((u) => !u)) return null; // never show a series with slices left out
+    series.push({
+      seriesUid: s.seriesUid,
+      seriesNumber: s.seriesNumber,
+      seriesDescription: s.seriesDescription,
+      modality: s.modality,
+      sopClassUID: s.sopClassUID,
+      plane: s.plane,
+      defaultWindowCenter: s.defaultWindowCenter,
+      defaultWindowWidth: s.defaultWindowWidth,
+      // The browser parser has always left these null (it reads binary tags as
+      // text), and the volume (MPR/MIP) loaders rely on their defaults. Passing
+      // real values here would change how CT volumes are built, so don't.
+      rows: null,
+      columns: null,
+      bitsAllocated: null,
+      bitsStored: null,
+      highBit: null,
+      pixelRepresentation: null,
+      instanceCount: urls.length,
+      urls,
+      positions: s.positionsMm,
+      bValues: s.bValues,
+      iop: s.imageOrientationPatient,
+      frameOfReferenceUID: s.frameOfReferenceUID,
+      pixelSpacing: s.pixelSpacing,
+      isScout: s.isScout,
+      isImageSeries: true,
+      droppedDerived: s.droppedDerived,
+      acquisitionTime: s.acquisitionTime,
+      contrastAgent: s.contrastAgent,
+      contrastStartTime: s.contrastStartTime,
+      temporalPosition: s.temporalPosition,
+    });
+  }
+  return series.length ? series : null;
+};
+
+async function loadS3Manifest(seriesFiles) {
+  const keys = seriesFiles.map(storageKeyOf);
+  if (keys.some((k) => !k)) return null;
+  const prefix = commonFolder(keys);
+  if (prefix.split("/").length < 4) return null;
+  const started = Date.now();
+  try {
+    while (Date.now() - started < MANIFEST_WAIT_MS) {
+      const res = await fetch(`${S3_MANIFEST_URL}?prefix=${encodeURIComponent(prefix)}`);
+      if (res.status !== 200 && res.status !== 202) return null;
+      const body = await res.json();
+      if (body.status === "partial") return null;
+      if (body.manifest) {
+        const series = seriesFromManifest(body.manifest, seriesFiles);
+        if (series) return { series, unreadable: 0, nonImage: body.manifest.nonImage || 0 };
+      }
+      // Being (re)built on the server.
+      await new Promise((r) => setTimeout(r, MANIFEST_POLL_MS));
+    }
+  } catch (e) {
+    console.warn("[useSeriesGrouping] server manifest unavailable:", e?.message || e);
+  }
+  return null;
+}
+
+/* ─── Resolve one study's grouping ─────────────────────────── */
+async function resolveGrouping(caseId, cacheKey, seriesFiles, onProgress, onPartial, { given, localOnly } = {}) {
+  if (given) {
+    const series = seriesFromManifest(given, seriesFiles, keyFromAnyUrl);
+    if (series) return { series, unreadable: 0, nonImage: given.nonImage || 0 };
+  }
+  // localOnly (patient link, not signed in): no server lookups, read the headers here.
+  if (!localOnly) {
+    /* PERF: fastest path first — a single JSON fetch, precomputed server-side. */
+    const manifest = await loadManifestFromServer(caseId, seriesFiles);
+    if (manifest) return { series: manifest.series, unreadable: 0, nonImage: manifest.nonImage || 0 };
+
+    const prebuilt = await loadS3Manifest(seriesFiles);
+    if (prebuilt) return prebuilt;
+  }
+
+  const persisted = localOnly ? null : await loadSeriesCacheFromBackend(cacheKey);
+  if (coversAll(persisted, seriesFiles, filePath)) {
+    // Cached URLs carry expired presigned query params — swap in fresh ones.
+    const fresh = new Map(seriesFiles.map((u) => [filePath(u), u]));
+    return {
+      series: persisted.series.map((s) => ({
+        ...s,
+        urls: s.urls.map((u) => fresh.get(filePath(u)) || u),
+      })),
+      unreadable: 0,
+      nonImage: persisted.nonImage || 0,
+    };
+  }
+
+  const parsed = await parseAllInChunks(seriesFiles, onProgress, onPartial);
+  const series = groupBySeries(parsed);
+  const unreadable = parsed.filter((p) => p._parseError).length;
+  const nonImage = series.nonImage;
+  // Never persist an incomplete result: the next open must try again.
+  if (unreadable === 0 && !localOnly) {
+    saveSeriesCacheToBackend(cacheKey, { series, files: seriesFiles.map(filePath), unreadable, nonImage });
+  }
+  return { series, unreadable, nonImage };
+}
+
 /* ─── Public hook ──────────────────────────────────────────── */
-export default function useSeriesGrouping({ caseId, seriesFiles, enabled = true }) {
+export default function useSeriesGrouping({ caseId, seriesFiles, enabled = true, manifest = null, localOnly = false }) {
   const cacheKey = caseId || (Array.isArray(seriesFiles) ? `__files_${seriesFiles.length}_${seriesFiles[0] || ""}` : null);
   const [state, setState] = useState(() => {
     const cached = cacheKey ? groupingCache.get(cacheKey) : null;
     return {
-      series:   cached?.series || null,
-      loading:  enabled && !cached && Array.isArray(seriesFiles) && seriesFiles.length > 0,
-      progress: null,
-      error:    null,
+      series:     cached?.series || null,
+      unreadable: 0,
+      nonImage:   cached?.nonImage || 0,
+      total:      0,
+      loading:    enabled && !cached && Array.isArray(seriesFiles) && seriesFiles.length > 0,
+      progress:   null,
+      partial:    null,
+      error:      null,
     };
   });
   const cancelRef = useRef(false);
 
   useEffect(() => {
     cancelRef.current = false;
+    const idle = { series: null, unreadable: 0, nonImage: 0, total: 0, loading: false, progress: null, partial: null, error: null };
 
     if (!enabled || !Array.isArray(seriesFiles) || seriesFiles.length === 0 || !cacheKey) {
-      setState({ series: null, loading: false, progress: null, error: null });
+      setState(idle);
       return;
     }
+    const total = seriesFiles.length;
 
     const cached = groupingCache.get(cacheKey);
-    if (cached) {
-      setState({ series: cached.series, loading: false, progress: null, error: null });
+    if (cached && cached.total === total) {
+      setState({ ...idle, series: cached.series, nonImage: cached.nonImage || 0, total });
       return;
     }
 
-    let promise = inflight.get(cacheKey);
+    const flightKey = `${cacheKey}|${total}`;
+    let promise = inflight.get(flightKey);
     if (!promise) {
-      promise = (async () => {
-        /* PERF: fastest path first — a single JSON fetch, fully precomputed
-           server-side. Skips both the client header parse AND the URL remap. */
-        const manifest = await loadManifestFromServer(caseId);
-        if (manifest) {
-          const entry = { series: manifest, parsedAt: Date.now() };
-          groupingCache.set(cacheKey, entry);
-          inflight.delete(cacheKey);
-          return manifest;
-        }
-
-        const persisted = await loadSeriesCacheFromBackend(cacheKey);
-        if (persisted) {
-          // Remap cached series.urls to fresh presigned URLs from current
-          // seriesFiles. Cached URLs contain expired presigned query params.
-          // Match by filename stem (stable UUID-prefixed .dcm name).
-          const freshByFilename = new Map();
-          for (const freshUrl of seriesFiles) {
-            try {
-              const stem = new URL(freshUrl).pathname.split("/").pop();
-              if (stem) freshByFilename.set(stem, freshUrl);
-            } catch {}
-          }
-          const remapped = persisted.series.map((s) => ({
-            ...s,
-            urls: s.urls.map((oldUrl) => {
-              try {
-                const stem = new URL(oldUrl).pathname.split("/").pop();
-                return freshByFilename.get(stem) || oldUrl;
-              } catch { return oldUrl; }
-            }),
-          }));
-          const remappedEntry = { ...persisted, series: remapped };
-          groupingCache.set(cacheKey, remappedEntry);
-          inflight.delete(cacheKey);
-          return remapped;
-        }
-        const parsed = await parseAllInChunks(seriesFiles, (done, total) => {
-          if (!cancelRef.current) setState((s) => ({ ...s, progress: { done, total } }));
-        });
-        const grouped = groupBySeries(parsed);
-        const cacheEntry = { series: grouped, parsedAt: Date.now() };
-        groupingCache.set(cacheKey, cacheEntry);
-        saveSeriesCacheToBackend(cacheKey, cacheEntry);
-        inflight.delete(cacheKey);
-        return grouped;
-      })();
-      inflight.set(cacheKey, promise);
+      promise = resolveGrouping(caseId, cacheKey, seriesFiles, (done, count) => {
+        if (!cancelRef.current) setState((s) => ({ ...s, progress: { done, total: count } }));
+      }, (partial) => {
+        // For the strip only: `series` stays null until every header is read.
+        if (!cancelRef.current) setState((s) => ({ ...s, partial }));
+      }, { given: manifest, localOnly })
+        .then(({ series, unreadable, nonImage }) => {
+          const labelled = addPhaseLabels(series);
+          if (unreadable === 0) groupingCache.set(cacheKey, { series: labelled, total, nonImage });
+          return { series: labelled, unreadable, nonImage };
+        })
+        .finally(() => inflight.delete(flightKey));
+      inflight.set(flightKey, promise);
     }
 
-    setState({ series: null, loading: true, progress: { done: 0, total: seriesFiles.length }, error: null });
+    setState({ ...idle, loading: true, total, progress: { done: 0, total } });
 
     promise.then(
-      (grouped) => {
+      ({ series, unreadable, nonImage }) => {
         if (cancelRef.current) return;
-        setState({ series: grouped, loading: false, progress: null, error: null });
+        setState({ ...idle, series, unreadable, nonImage, total });
       },
-      (err) => {
+      (error) => {
         if (cancelRef.current) return;
-        setState({ series: null, loading: false, progress: null, error: err });
+        setState({ ...idle, error });
       }
     );
 

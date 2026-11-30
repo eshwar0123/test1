@@ -14,9 +14,11 @@
 
 import React, { useRef, useEffect } from "react";
 
-const TILE_WIDTH = 110;
-const TILE_HEIGHT = 96;
 const STRIP_WIDTH = 134;
+const STRIP_WIDTH_COMPACT = 96; // phones: a narrow column so the image keeps the screen
+
+/** Strip width in px, so the viewer can reserve exactly that much room. */
+export const seriesStripWidth = (compact) => (compact ? STRIP_WIDTH_COMPACT : STRIP_WIDTH);
 
 /* Colors must match the viewport border colors used in CornerstoneDicomGrid
    (Phase 2). Blue is the Phase 1 single-active-series color. */
@@ -25,21 +27,6 @@ const VIEWPORT_COLORS = {
   1: "#EF9F27", // amber  — slot 1 (sagittal in 3-up; top-right in compare)
   2: "#97C459", // green  — slot 2 (coronal in 3-up; bottom-left in compare)
   3: "#E24B4A", // red    — slot 3 (compare only — bottom-right)
-};
-
-/* Shortform mapping so long sequence descriptions still fit in a tile */
-const shortSeriesLabel = (desc, modality) => {
-  if (!desc) return modality || "Unnamed";
-  const d = String(desc).trim();
-  // Replace common verbose pieces with concise ones for the tile.
-  return d
-    .replace(/AAHead_Scout/i, "Scout")
-    .replace(/Localizer/i, "Loc")
-    .replace(/ax(?:ial)?/i, "Ax")
-    .replace(/sag(?:ittal)?/i, "Sag")
-    .replace(/cor(?:onal)?/i, "Cor")
-    .replace(/\s+/g, " ")
-    .slice(0, 28);
 };
 
 /**
@@ -52,6 +39,8 @@ const shortSeriesLabel = (desc, modality) => {
  * @param {boolean} [props.loading]      — show progress shimmer
  * @param {Object}  [props.progress]     — { done, total }
  * @param {boolean} [props.forceShow]    — render even if only one series exists (useful in compare mode)
+ * @param {boolean} [props.compact]      — narrow layout for phones
+ * @param {number}  [props.nonImageCount] — DICOM objects left out because they are not images
  * @param {Object}  [props.style]
  */
 export default function SeriesPickerStrip({
@@ -63,9 +52,19 @@ export default function SeriesPickerStrip({
   onClose,
   loading = false,
   progress = null,
+  partial = null,
   forceShow = false,
+  compact = false,
+  nonImageCount = 0,
   style,
 }) {
+  const width = seriesStripWidth(compact);
+  const pad = compact ? 6 : 12;
+  const baseStyle = { ...stripBaseStyle, width, minWidth: width, ...style };
+  const listStyle = { ...rowStyle, padding: `10px ${pad}px 12px` };
+  const tileStyle = { ...tileButtonStyle, width: width - 2 * pad };
+  const thumbStyle = { ...thumbBoxStyle, height: compact ? 64 : 96 };
+
   const scrollRef = useRef(null);
   const activeTileRef = useRef(null);
 
@@ -92,16 +91,32 @@ export default function SeriesPickerStrip({
   if (loading) {
     const pct = progress?.total ? Math.round((progress.done / progress.total) * 100) : 0;
     return (
-      <div style={{ ...stripBaseStyle, ...style }}>
+      <div style={baseStyle}>
         <div style={stripHeaderStyle}>
           <span style={stripHeaderLabelStyle}>SERIES</span>
           <span style={{ color: "#64748b", fontSize: 10 }}>
             {progress?.done ?? 0} / {progress?.total ?? "…"} ({pct}%)
           </span>
         </div>
-        <div style={{ ...rowStyle, justifyContent: "center", color: "#64748b", fontSize: 11 }}>
-          Reading…
-        </div>
+        {partial?.length ? (
+          // Series found so far. Not selectable: their slices may still be arriving.
+          <div style={listStyle}>
+            {partial.map((s, idx) => (
+              <div key={s.seriesUid} aria-disabled="true" style={{ ...tileStyle, cursor: "wait", opacity: 0.65 }}>
+                <div style={{ ...tileLabelStyle, color: "#e2e8f0" }}>
+                  <div style={tileCountStyle}>
+                    {s.seriesNumber ?? `#${idx + 1}`}/{s.instanceCount}…
+                  </div>
+                  <div>{s.seriesDescription}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div style={{ ...rowStyle, justifyContent: "center", color: "#64748b", fontSize: 11 }}>
+            Reading…
+          </div>
+        )}
       </div>
     );
   }
@@ -119,10 +134,17 @@ export default function SeriesPickerStrip({
 
   /* ── Normal render ─────────────────────────────────────── */
   return (
-    <div style={{ ...stripBaseStyle, ...style }}>
+    <div style={baseStyle}>
       <div style={stripHeaderStyle}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%" }}>
-          <span style={stripHeaderLabelStyle}>SERIES · {series.length}</span>
+          <span
+            style={stripHeaderLabelStyle}
+            title={nonImageCount > 0
+              ? `${nonImageCount} non-image object(s) (reports, presentation states) are not shown as series`
+              : undefined}
+          >
+            SERIES · {series.length}
+          </span>
           {onClose && (
             <button
               onClick={onClose}
@@ -137,12 +159,13 @@ export default function SeriesPickerStrip({
         <span style={{ color: "#475569", fontSize: 10 }}>tap to mount</span>
       </div>
 
-      <div ref={scrollRef} style={rowStyle}>
+      <div ref={scrollRef} style={listStyle}>
         {series.map((s, idx) => {
           const isActive = !!colorByUid[s.seriesUid];
           const ringColor = colorByUid[s.seriesUid] || "transparent";
-          const seNum = s.seriesNumber != null ? `SE ${s.seriesNumber}` : `#${idx + 1}`;
-          const label = shortSeriesLabel(s.seriesDescription, s.modality);
+          // "<SeriesNumber>/<image count>", then the scanner's description in full.
+          const seNum = s.seriesNumber != null ? String(s.seriesNumber) : `#${idx + 1}`;
+          const label = s.seriesDescription || s.modality || "Unnamed series";
           const thumb = thumbs[s.seriesUid];
 
           return (
@@ -151,16 +174,21 @@ export default function SeriesPickerStrip({
               ref={isActive ? activeTileRef : null}
               type="button"
               onClick={() => onSelectSeries?.(s.seriesUid)}
-              title={`${seNum} — ${s.seriesDescription || s.modality || ""}\n${s.instanceCount} slice${s.instanceCount === 1 ? "" : "s"}`}
+              title={[
+                `Series ${seNum} — ${label}`,
+                s.phaseLabel && `${s.phaseLabel} (${s.phaseNote})`,
+                `${s.instanceCount} slice${s.instanceCount === 1 ? "" : "s"}`,
+                s.droppedDerived > 0 && `${s.droppedDerived} derived image(s) not shown`,
+              ].filter(Boolean).join("\n")}
               style={{
-                ...tileButtonStyle,
+                ...tileStyle,
                 borderColor: isActive ? ringColor : "#1e2a3a",
                 boxShadow: isActive ? `0 0 0 1px ${ringColor}66` : "none",
               }}
             >
               <div
                 style={{
-                  ...thumbBoxStyle,
+                  ...thumbStyle,
                   background: thumb ? `url("${thumb}") center/cover no-repeat #0a0a0a` : "#0a0a0a",
                 }}
               >
@@ -169,10 +197,6 @@ export default function SeriesPickerStrip({
                     {s.modality || "DCM"}
                   </span>
                 )}
-                {/* SE badge */}
-                <span style={seBadgeStyle}>{seNum}</span>
-                {/* Slice count */}
-                <span style={countBadgeStyle}>{s.instanceCount}</span>
                 {/* Scout marker */}
                 {s.isScout && (
                   <span style={scoutBadgeStyle} title="Scout / localizer">
@@ -180,13 +204,12 @@ export default function SeriesPickerStrip({
                   </span>
                 )}
               </div>
-              <div
-                style={{
-                  ...tileLabelStyle,
-                  color: isActive ? ringColor : "#cbd5e1",
-                }}
-              >
-                {label}
+              <div style={{ ...tileLabelStyle, color: isActive ? ringColor : "#e2e8f0" }}>
+                <div style={tileCountStyle}>{seNum}/{s.instanceCount}</div>
+                <div>{label}</div>
+                {s.phaseLabel && (
+                  <div style={{ fontWeight: 700, color: "#fbbf24" }}>{s.phaseLabel}</div>
+                )}
               </div>
             </button>
           );
@@ -242,7 +265,6 @@ const rowStyle = {
 
 const tileButtonStyle = {
   flexShrink: 0,
-  width: TILE_WIDTH,
   background: "transparent",
   border: "2px solid #1e2a3a",
   borderRadius: 6,
@@ -257,7 +279,6 @@ const tileButtonStyle = {
 
 const thumbBoxStyle = {
   width: "100%",
-  height: TILE_HEIGHT,
   position: "relative",
   display: "flex",
   alignItems: "center",
@@ -269,32 +290,6 @@ const thumbPlaceholderStyle = {
   fontWeight: 600,
   color: "#475569",
   letterSpacing: "0.06em",
-};
-
-const seBadgeStyle = {
-  position: "absolute",
-  top: 4,
-  left: 4,
-  fontSize: 9,
-  fontWeight: 600,
-  color: "#e2e8f0",
-  background: "rgba(0,0,0,0.55)",
-  padding: "1px 5px",
-  borderRadius: 3,
-  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-};
-
-const countBadgeStyle = {
-  position: "absolute",
-  bottom: 4,
-  right: 4,
-  fontSize: 9,
-  fontWeight: 500,
-  color: "#cbd5e1",
-  background: "rgba(0,0,0,0.55)",
-  padding: "1px 5px",
-  borderRadius: 3,
-  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
 };
 
 const scoutBadgeStyle = {
@@ -328,10 +323,15 @@ const closeButtonStyle = {
 
 const tileLabelStyle = {
   fontSize: 10,
-  padding: "4px 6px",
-  textAlign: "center",
-  whiteSpace: "nowrap",
-  overflow: "hidden",
-  textOverflow: "ellipsis",
+  lineHeight: 1.3,
+  padding: "4px 5px 5px",
+  textAlign: "left",
+  whiteSpace: "normal",       // full description, wrapped — never cut short
+  overflowWrap: "anywhere",   // sequence names are long and have no spaces
   background: "#0b0f16",
+};
+
+const tileCountStyle = {
+  fontWeight: 700,
+  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
 };

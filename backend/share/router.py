@@ -15,6 +15,7 @@ backend/share/router.py
 import json
 import os
 import secrets
+from datetime import datetime, timezone
 from typing import List
 from urllib.parse import quote
 
@@ -22,6 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel
 
 from auth.dependencies import get_current_user
+from auth.scan_access import share_cookie, signed_query
 from database import get_conn
 from . import crud
 
@@ -34,7 +36,7 @@ _NO_STORE = {"Cache-Control": "no-store"}
 
 def _series_for_prefix(prefix: str) -> List[dict]:
     """Series with presigned instance URLs for an S3 study folder."""
-    from s3_storage import s3, S3_BUCKET, presigned_download
+    from s3_storage import list_all_objects, list_study_dicom_objects, presigned_download
     from radiologist.series_manifest import get_s3_manifest
 
     series: List[dict] = []
@@ -59,8 +61,7 @@ def _series_for_prefix(prefix: str) -> List[dict]:
 
     if not series:
         # No parsable manifest: fall back to the folder's .dcm files as one stack.
-        listing = s3.list_objects_v2(Bucket=S3_BUCKET, Prefix=prefix)
-        keys = sorted(o["Key"] for o in listing.get("Contents", []) if o["Key"].lower().endswith(".dcm"))
+        keys = sorted(o["Key"] for o in list_study_dicom_objects(prefix))
         if keys:
             series.append({
                 "seriesUid": "all", "description": "", "modality": None, "isScout": False,
@@ -71,17 +72,32 @@ def _series_for_prefix(prefix: str) -> List[dict]:
         # Plain JPG / JPEG / PNG X-rays: served as DICOM, converted on the fly by the backend
         # (radiologist.series_manifest.image_as_dicom - nothing is stored). Only reached when
         # the study has no .dcm files, so existing DICOM links behave exactly as before.
-        listing = s3.list_objects_v2(Bucket=S3_BUCKET, Prefix=prefix)
         keys = sorted(
-            o["Key"] for o in listing.get("Contents", [])
+            o["Key"] for o in list_all_objects(prefix)
             if o["Key"].lower().endswith((".jpg", ".jpeg", ".png"))
         )
         if keys:
             series.append({
                 "seriesUid": "images", "description": "", "modality": None, "isScout": False,
-                "urls": [f"{crud.PATIENT_LINK_BASE_URL}/api/radiology/image-dicom/{quote(k)}.dcm" for k in keys],
+                "urls": [f"{crud.PATIENT_LINK_BASE_URL}/api/radiology/image-dicom/{quote(k)}.dcm"
+                         f"?{signed_query(k, IMAGE_URL_TTL_SECONDS)}" for k in keys],
             })
     return series
+
+
+def _viewer_manifest(prefix: str):
+    """Saved series manifest, so the page lists series without reading every header.
+    None when it is not current; the page then reads the headers itself."""
+    try:
+        from s3_storage import list_study_dicom_objects
+        from radiologist.series_manifest import manifest_state
+
+        keys = [o["Key"] for o in list_study_dicom_objects(prefix)]
+        state, saved = manifest_state(prefix, keys)
+        return saved if state == "ready" else None
+    except Exception as exc:  # noqa: BLE001
+        print(f"[share] manifest unavailable: {exc}")
+        return None
 
 
 def _patient_summary(conn, case_id: str) -> dict:
@@ -188,16 +204,27 @@ def patient_view(token: str, body: PatientOpenIn):
             raise HTTPException(404, "Images not found")
 
         crud.record_access(conn, link["link_id"])
-        return Response(
+        response = Response(
             content=json.dumps({
                 "expires_at": link["expires_at"].isoformat(),
                 "image_url_ttl_seconds": IMAGE_URL_TTL_SECONDS,
                 "patient": _patient_summary(conn, link["case_id"]),
                 "series": series,
+                "manifest": _viewer_manifest(prefix),
             }),
             media_type="application/json",
             headers=_NO_STORE,
         )
+        # Lets the viewer fetch this study's files (only these) without a login.
+        # Never outlives the link itself; the page renews it by posting again.
+        remaining = int((link["expires_at"] - datetime.now(timezone.utc)).total_seconds())
+        ttl = max(1, min(IMAGE_URL_TTL_SECONDS, remaining))
+        name, value = share_cookie(prefix, ttl)
+        response.set_cookie(
+            name, value, max_age=ttl, path="/api/radiology/", httponly=True,
+            secure=crud.PATIENT_LINK_BASE_URL.startswith("https"), samesite="strict",
+        )
+        return response
     finally:
         conn.close()
 

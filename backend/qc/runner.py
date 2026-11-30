@@ -274,6 +274,11 @@ def run_qc_for_case(case_meta: dict) -> None:
                 print(f"[runner] S3 upload failed (non-fatal, using local): {s3_err}")
                 primary_s3_key = None
 
+            # Files are in S3: build the series list now, before anyone opens the case.
+            if primary_s3_key:
+                from radiologist.manifest_jobs import queue_manifest
+                queue_manifest(primary_s3_key)
+
             # Insert approved case into organization_schema.bulk_uploads
             row_id = qc_crud.insert_bulk_upload_after_qc(
                 case_meta  = case_meta,

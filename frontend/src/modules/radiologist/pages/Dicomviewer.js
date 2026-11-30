@@ -14,6 +14,7 @@
   import "./DicomViewer.css";
 
   import * as csCore from "@cornerstonejs/core";
+  import { GRAPHICS_LOST_EVENT, isGraphicsLost } from "./DicomViewer/dicom/utils/gpuLifecycle";
   import {
     LengthTool,
     RectangleROITool,
@@ -68,10 +69,15 @@
   import useCornerstoneDicomControls from "./DicomViewer/dicom/hooks/useCornerstoneDicomControls";
   import useViewerDataLoader, { toSameOriginUrl } from "./DicomViewer/hooks/useViewerDataLoader";
   import useSeriesGrouping from "./DicomViewer/hooks/useSeriesGrouping";
+
+  // Strip entry for a study that has no grouped series list (single image).
+  const SINGLE_SERIES_UID = "__single__";
   import useSeriesThumbnails from "./DicomViewer/hooks/useSeriesThumbnails";
-  import SeriesPickerStrip from "./DicomViewer/components/SeriesPickerStrip";
+  import SeriesPickerStrip, { seriesStripWidth } from "./DicomViewer/components/SeriesPickerStrip";
   import useCompareModeLoader from "./DicomViewer/hooks/useCompareModeLoader";
   import useViewerSync from "./DicomViewer/hooks/useViewerSync";
+  import useBValueLabels from "./DicomViewer/hooks/useBValueLabels";
+  import useVisibleSeriesPrefetch from "./DicomViewer/hooks/useVisibleSeriesPrefetch";
   import useLinkedCrosshair from "./DicomViewer/hooks/useLinkedCrosshair";
   import useLocatorLines from "./DicomViewer/hooks/useLocatorLines";
   import { setSyncMode, setWorldPoint, reset as resetWorldSync } from "./DicomViewer/utils/WorldSyncStore";
@@ -151,7 +157,27 @@
     );
   });
 
-  export default function DicomViewer() {
+  function EmbedHeader({ title, subtitle, onClose }) {
+    return (
+      <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "8px 14px", background: "#0b1220", color: "#e2e8f0", borderBottom: "1px solid #1e293b", flex: "0 0 auto" }}>
+        <img src="/logo1.png" alt="Onix AI" style={{ height: 26 }} onError={(e) => { e.currentTarget.style.display = "none"; }} />
+        <span style={{ fontWeight: 700, fontSize: 14, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{title}</span>
+        <span style={{ marginLeft: "auto", fontSize: 12, color: "#94a3b8", textAlign: "right" }}>{subtitle}</span>
+        {onClose && (
+          <button type="button" onClick={onClose} style={{ background: "transparent", border: "1px solid #7f1d1d", color: "#f87171", borderRadius: 8, fontSize: 13, fontWeight: 700, padding: "5px 14px", cursor: "pointer" }}>
+            Close
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  /* `embed` reuses this viewer outside the radiologist portal:
+       mode "shared"  - patient link: images + viewing tools only
+       mode "preview" - organization "View": series strip + images, no tools
+     Neither has a case id in scope, so no report, chat, AI or annotation call runs.
+     { mode, study, title, subtitle, manifest, groupingCaseId, onClose } */
+  export default function DicomViewer({ embed = null } = {}) {
     const location = useLocation();
     const navigate = useNavigate();
 
@@ -185,9 +211,9 @@
   // same 15-field contract passed as URL query params. seriesFiles is JSON-encoded since
   // it's the one non-primitive field. See repository_1.js's openViewer() for the state
   // shape this mirrors.
-  const hasRouterState = location.state && Object.keys(location.state).length > 0;
+  const hasRouterState = !embed && location.state && Object.keys(location.state).length > 0;
   const queryState = React.useMemo(() => {
-    if (hasRouterState) return null;
+    if (embed || hasRouterState) return null;
     const qp = new URLSearchParams(location.search);
     if (!qp.has("caseId")) return null;
     let seriesFiles = null;
@@ -222,7 +248,7 @@
   // Seed localStorage's "auth" blob from a `token`/`userId` query param before anything
   // below reads it — every report/annotation/chat/MedSAM call in this file authenticates
   // off localStorage("auth"), which a fresh WebView tab otherwise has no way to populate.
-  if (!hasRouterState && typeof window !== "undefined") {
+  if (!embed && !hasRouterState && typeof window !== "undefined") {
     const qp = new URLSearchParams(location.search);
     const qpToken = qp.get("token");
     const qpUserId = qp.get("userId");
@@ -239,7 +265,7 @@
     fileUrl, filename, seriesFiles, patientName, patientAge: storedPatientAge, patientSex, caseId, clientId,
     priority, status, study, modality: caseModality, referredBy, location: caseLocation, waitMins,
     isImage: stateIsImage,
-  } = hasRouterState ? location.state : (queryState || {});
+  } = embed ? embed.study : hasRouterState ? location.state : (queryState || {});
   // Stored age, or - when it is empty / 0 - the age written after the patient name ("NAME 54Y/M").
   const patientAge = resolvePatientAge(storedPatientAge, patientName);
 
@@ -252,11 +278,19 @@
 
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
+    // The browser took the WebGL context away (GPU driver reset / GPU process
+    // crash). Nothing can be drawn until the page is reloaded.
+    const [graphicsLost, setGraphicsLost] = useState(() => isGraphicsLost());
+    useEffect(() => {
+      const onLost = () => setGraphicsLost(true);
+      window.addEventListener(GRAPHICS_LOST_EVENT, onLost);
+      return () => window.removeEventListener(GRAPHICS_LOST_EVENT, onLost);
+    }, []);
     // JPG/PNG cases open in the normal DICOM viewer: the backend converts each image to DICOM
     // on the fly (see utils/imageDicomUrl.js), so every DICOM tool works on it.
     const [imageSpacing, setImageSpacing] = useState(null);
     useEffect(() => {
-      if (!isImage) return undefined;
+      if (!isImage || embed) return undefined;
       let alive = true;
       fetchImageScale(imageKeyOf(imageUrls[0])).then((v) => { if (alive) setImageSpacing(v); });
       return () => { alive = false; };
@@ -347,7 +381,7 @@
     const [qcResult, setQcResult] = useState(null); // full QC payload from backend
     // Side panel starts closed on mobile so the scan is visible; the arrow toggle reopens it.
     const [showSidebar, setShowSidebar] = useState(
-      () => !(typeof window !== "undefined" && window.matchMedia?.("(max-width: 768px)").matches)
+      () => !embed && !(typeof window !== "undefined" && window.matchMedia?.("(max-width: 768px)").matches)
     );
 
     // MedSAM Segmentation
@@ -393,7 +427,7 @@
     const [dicomSlotPlanes, setDicomSlotPlanes] = useState(["axial", "sagittal", "coronal"]);
     const [activeDicomSlot, setActiveDicomSlot] = useState(0);
     // Cross-reference sync (scroll-sync + reference lines) across grid cells.
-    const [syncEnabled, setSyncEnabled] = useState(true);
+    const [syncEnabled, setSyncEnabled] = useState(embed?.mode !== "preview");
     // Scroll-sync across NIfTI panels.
     const [niftiSyncEnabled, setNiftiSyncEnabled] = useState(true);
     // NIfTI MPR — triplanar layout active flag.
@@ -406,7 +440,7 @@
     const [niftiSlabThicknessMm, setNiftiSlabThicknessMm] = useState(20);
     const [niftiProjectionReadyToken, setNiftiProjectionReadyToken] = useState(0);
     // Linked crosshair lines — independent on/off from scroll-sync.
-    const [crosshairEnabled, setCrosshairEnabled] = useState(true);
+    const [crosshairEnabled, setCrosshairEnabled] = useState(embed?.mode !== "preview");
     // "line" = crosshair lines + centre circle (current default)
     // "pointer" = centre circle only (no lines); single-click fires anatomy lookup
     const [crosshairMode, setCrosshairMode] = useState("line");
@@ -483,6 +517,8 @@
     const [projectionMode, setProjectionMode] = useState(PROJECTION_MODES.NONE);
     const [slabThicknessMm, setSlabThicknessMm] = useState(SLAB_THICKNESS_DEFAULT_MM);
     const [mprReadyToken, setMprReadyToken] = useState(0);
+    // Volume MPR slice loading: null once every slice is in.
+    const [mprProgress, setMprProgress] = useState(null);
     // Plane shown by the single-pane volume MIP view (layoutMode === "volMip").
     const [volMipPlane, setVolMipPlane] = useState("axial");
     // Render quality (interpolation + sampling density) for the volume views.
@@ -580,7 +616,9 @@
         : (Array.isArray(fetchedSeriesUrls) && fetchedSeriesUrls.length > 1 ? fetchedSeriesUrls : seriesFiles);
 
     const seriesGrouping = useSeriesGrouping({
-      caseId,
+      caseId: embed ? embed.groupingCaseId : caseId,
+      manifest: embed?.manifest,
+      localOnly: embed?.mode === "shared",
       seriesFiles: effectiveSeriesFilesForGrouping,
       enabled: !isNifti && !isImage && Array.isArray(effectiveSeriesFilesForGrouping) && effectiveSeriesFilesForGrouping.length > 1,
     });
@@ -871,6 +909,7 @@
     // Per-slot series resolver covering every layout (mirrors the sync-hook
     // lambda, plus the single-pane fallback to currentSeriesUid).
     const regionSeriesUidForSlot = (slot) => {
+      if (!showDicomTriPlanar && layoutMode === "mpr3") return currentSeriesUid || null;
       if (layoutMode === "mpr3") return mprViewportSeries?.[slot] || currentSeriesUid || null;
       if (layoutMode === "compare2x2" || useMultiGrid) return compareViewportSeries?.[slot] || null;
       return currentSeriesUid || null;
@@ -953,13 +992,17 @@
       sync as you scroll slices or switch series. */
     const getSlotAnnotation = (slot) => {
       try {
-        const vpId = getDicomViewportIdForSlot(slot);
+        // Single view has one viewport, DICOM_SINGLE, showing currentSeriesUid.
+        // getDicomViewportIdForSlot and the per-pane map don't apply to it.
+        const single = !showDicomTriPlanar;
+        const vpId = single ? "DICOM_SINGLE" : getDicomViewportIdForSlot(slot);
         const vp = renderingEngineRef.current?.getViewport?.(vpId);
         const imageId = vp?.getCurrentImageId?.() || vp?.getImageIds?.()?.[0] || null;
         const ser = imageId ? csCore.metaData.get("generalSeriesModule", imageId) : null;
         const std = imageId ? csCore.metaData.get("generalStudyModule", imageId) : null;
-        const uid =
-          layoutMode === "compare2x2" || useMultiGrid
+        const uid = single
+          ? currentSeriesUid
+          : layoutMode === "compare2x2" || useMultiGrid
             ? compareViewportSeries?.[slot]
             // volMpr always reformats a single series (currentSeriesUid, the
             // same one useVolumeMprLoader reads) — mprViewportSeries belongs
@@ -969,11 +1012,14 @@
               ? currentSeriesUid
               : mprViewportSeries?.[slot] || currentSeriesUid;
         const grp = seriesGrouping?.series?.find?.((s) => s.seriesUid === uid);
+        // The series that owns the image on screen wins: its number is the one in
+        // the series strip, even when single files carry a different one.
+        const shown = layoutMode === "volMpr" ? grp : seriesByViewport[vpId];
         return {
           studyDescription: std?.studyDescription || study || null,
-          seriesDescription: ser?.seriesDescription || grp?.seriesDescription || null,
-          seriesNumber: ser?.seriesNumber ?? grp?.seriesNumber ?? null,
-          modality: ser?.modality || grp?.modality || caseModality || null,
+          seriesDescription: shown?.seriesDescription || ser?.seriesDescription || grp?.seriesDescription || null,
+          seriesNumber: shown?.seriesNumber ?? ser?.seriesNumber ?? grp?.seriesNumber ?? null,
+          modality: shown?.modality || ser?.modality || grp?.modality || caseModality || null,
         };
       } catch {
         return { studyDescription: study || null, modality: caseModality || null };
@@ -1557,7 +1603,7 @@
     // Technician "report only" mode (opened from the technician Case Queue edit icon):
     // skip the viewer, open the report editor straight away with the viewer column
     // collapsed, and go back to the queue when the editor is closed.
-    const reportOnly = !!location.state?.reportOnly;
+    const reportOnly = !embed && !!location.state?.reportOnly;
     const openReportRef = useRef(null);
     const reportOnlyOpenedRef = useRef(false);
     useEffect(() => {
@@ -2547,6 +2593,13 @@
         },
       });
 
+      /* Viewer closed (route left): give the decoded slices of this case back.
+         Runs only on unmount, so switching series or modes inside a case still
+         reuses everything already decoded. */
+      useEffect(() => () => {
+        try { csCore.cache.purgeCache(); } catch {}
+      }, []);
+
       /* ─── Phase 2: volume MPR + linked crosshairs ───────────────
         One series, three orthographic reformats (axial/sagittal/coronal).
         CrosshairsTool links them — drag in any pane recenters all three.
@@ -2565,6 +2618,7 @@
         // Apply the active projection on freshly built viewports (defensive: the
         // live useVolumeProjection effect also re-applies on changes).
         getProjection,
+        onProgress: setMprProgress,
         // Bump a token whenever the volume MPR (re)loads so useVolumeProjection
         // re-applies the active MIP/MinIP/Average slab to the fresh viewports.
         onReady: () => {
@@ -2682,6 +2736,20 @@
         slabThicknessMm,
         renderQuality,
         readyToken: mprReadyToken,
+      });
+
+      // Series and b-value of the image on screen, for the corner overlays.
+      const { bValueByViewport, seriesByViewport } = useBValueLabels(seriesGrouping.series);
+
+      /* Background-download only the series on screen (not the whole study).
+        Off in the volume layouts, whose loaders fetch their own series. */
+      useVisibleSeriesPrefetch({
+        enabled: isCornerstoneDicom && !isVolumeLayout,
+        renderingEngineRef,
+        series: seriesGrouping.series,
+        groupingPending:
+          !isNifti && !isImage && !seriesGrouping.series && !seriesGrouping.error &&
+          (effectiveSeriesFilesForGrouping?.length || 0) > 1,
       });
 
       /* ─── Cross-reference sync (scroll-sync + reference lines) ───
@@ -3169,6 +3237,7 @@
         // treat it as transient — don't open the save dialog / annotation tab.
         const isFromAnnotationPanel = ["line", "box", "circle", "free", "arrow"].includes(annTool);
         if (
+          embed ||
           !isFromAnnotationPanel ||
           (toolName === LengthTool.toolName && annTool !== "line") ||
           (
@@ -3256,7 +3325,7 @@
     ]);
 
     useEffect(() => {
-      if (!isCornerstoneNifti && !isCornerstoneDicom) return;
+      if (embed || (!isCornerstoneNifti && !isCornerstoneDicom)) return;
       if (annSaveDialog.open) return;
       if (!dbAnnotationsLoadedRef.current) return;
       let items = [];
@@ -3304,7 +3373,7 @@
     ]);
 
     useEffect(() => {
-      if (!isCornerstoneNifti && !isCornerstoneDicom) return;
+      if (embed || (!isCornerstoneNifti && !isCornerstoneDicom)) return;
       if (annSaveDialog.open) return;
       const id = setInterval(() => {
         if (!dbAnnotationsLoadedRef.current) return;
@@ -3355,10 +3424,29 @@
 
     // Mobile: with no series list (single image, e.g. X-ray) the left strip renders
     // nothing, so drop its reserved space and reopen tab entirely.
+    const isNarrowScreen =
+      typeof window !== "undefined" && !!window.matchMedia?.("(max-width: 768px)").matches;
+
+    /* Every study shows a series strip. When there is no grouped list (a single
+      image, or a plain JPG/PNG X-ray) list the one series on screen, so the
+      radiologist can see that it is the whole study and not a failed load. */
+    const hasGroupedSeries = Array.isArray(seriesGrouping.series) && seriesGrouping.series.length > 0;
+    const stripSeries =
+      hasGroupedSeries || isNifti || loading || seriesGrouping.loading || !fileUrl
+        ? seriesGrouping.series
+        : [{
+            seriesUid: SINGLE_SERIES_UID,
+            seriesNumber: dicomOverlayMeta?.seriesNumber ?? 1,
+            seriesDescription: dicomOverlayMeta?.seriesDescription || study || "",
+            modality: dicomOverlayMeta?.modality || caseModality || null,
+            instanceCount: dicomTotalSlices || 1,
+          }];
+    // Space the strip takes on the left: its width plus the inset around it.
+    const stripInset = isNarrowScreen ? 2 : 10;
+    const stripReserve = seriesStripWidth(isNarrowScreen) + stripInset + (isNarrowScreen ? 2 : 0);
+
     const hideEmptySeriesStripMobile =
-      typeof window !== "undefined" &&
-      !!window.matchMedia?.("(max-width: 768px)").matches &&
-      !(Array.isArray(seriesGrouping.series) && seriesGrouping.series.length > 0);
+      isNarrowScreen && !(Array.isArray(stripSeries) && stripSeries.length > 0);
 
     const slotAtPoint = (cx, cy) => {
       if (!showDicomTriPlanar) return 0;
@@ -3670,6 +3758,9 @@
     return (
       <div ref={viewerRootRef} style={{ height: "100vh", width: "100%", background: "#000", overflow: "hidden" }}>
         <CCard className="h-100 d-flex flex-column">
+          {embed ? (
+            <EmbedHeader title={embed.title} subtitle={embed.subtitle} onClose={embed.onClose} />
+          ) : (
           <ViewerHeader
             filename={filename}
             isNifti={isNifti}
@@ -3774,14 +3865,30 @@
 
 
           />
+          )}
 
           <CCardBody className="p-0 position-relative flex-grow-1" style={{ backgroundColor: "black", overflow: "hidden", minHeight: 0 }}>
+            {graphicsLost && (
+              <div
+                className="d-flex flex-column justify-content-center align-items-center text-center text-white"
+                style={{ position: "absolute", inset: 0, zIndex: 3000, backgroundColor: "rgba(0, 0, 0, 0.92)", padding: 24 }}
+              >
+                <h4 className="text-danger">Graphics context was lost</h4>
+                <p className="mb-3">The browser stopped the graphics card for this page, so images can no longer be drawn. Reload the viewer to continue.</p>
+                <CButton color="light" size="sm" onClick={() => window.location.reload()}>
+                  Reload viewer
+                </CButton>
+              </div>
+            )}
+
             {error && (
               <div className="d-flex flex-column justify-content-center align-items-center h-100 text-danger position-relative" style={{ zIndex: 20 }}>
                 <h4>{error}</h4>
-                <CButton color="light" size="sm" onClick={() => navigate("/radiologist/repository1")} className="mt-3">
-                  Return to Repository
-                </CButton>
+                {!embed && (
+                  <CButton color="light" size="sm" onClick={() => navigate("/radiologist/repository1")} className="mt-3">
+                    Return to Repository
+                  </CButton>
+                )}
               </div>
             )}
 
@@ -3809,7 +3916,7 @@
               <div
                 style={{
                   display: "grid",
-                  gridTemplateColumns: showReport
+                  gridTemplateColumns: embed ? "1fr" : showReport
                     ? (reportViewerCollapsed ? "0px minmax(0,1fr)" : "minmax(0,1fr) 1fr")
                     : showSidebar
                       ? `minmax(0,1fr) ${sidePanelWidth}px`
@@ -3837,13 +3944,15 @@
                     panel is full-screen (grid track is 0px) — otherwise this
                     reservation pokes through the card's black background as a
                     stray vertical bar down the left edge. */
-                  paddingLeft: (showReport && reportViewerCollapsed) || hideEmptySeriesStripMobile ? 0 : (showSeriesStrip ? 144 : 28),
+                  paddingLeft: (showReport && reportViewerCollapsed) || hideEmptySeriesStripMobile ? 0 : (showSeriesStrip ? stripReserve : 28),
                   boxSizing: "border-box",
                   /* Clip the toolbar/viewports when the column is collapsed to
                     zero width via the report panel's edge arrow. */
                   overflow: showReport && reportViewerCollapsed ? "hidden" : undefined,
                 }}>
+                  {embed?.mode !== "preview" && (
                   <DicomToolbar
+                    showSaveImage={!embed}
                     showGridMenu={showGridMenu}
                     setShowGridMenu={setShowGridMenu}
                     dicomGridSelected={dicomGridSelected}
@@ -3916,6 +4025,7 @@
                       }
                     }}
                   />
+                  )}
 
                   <div
                     onDoubleClick={handleAnatomyDoubleClick}
@@ -3979,7 +4089,7 @@
                       viewportId={getDicomViewportIdForSlot(activeDicomSlot)}
                     />
 
-                    {isImage && !showDicomTriPlanar && (
+                    {!embed && isImage && !showDicomTriPlanar && (
                       <ImageScaleBar spacing={imageSpacing} onApply={applyImageScale} onClear={() => rebuildImageStack(0)} />
                     )}
 
@@ -3998,6 +4108,7 @@
                         deleteLastLengthOnDicomSlot={deleteLastLengthOnDicomSlot}
                         isScopedToolActive={isScopedDicomToolActive}
                         dicomSliceBySlot={dicomSliceBySlot}
+                        getBValueLabel={(slot) => bValueByViewport[getDicomViewportIdForSlot(slot)]}
                         dicomMouseBySlot={dicomMouseBySlot}
                         dicomCrosshairBySlot={dicomCrosshairBySlot}
                         dicomCrosshairColor={dicomCrosshairColor}
@@ -4020,7 +4131,7 @@
                               );
                               return s ? {
                                 seriesNumber: s.seriesNumber,
-                                seriesDescription: s.seriesDescription,
+                                seriesDescription: [s.seriesDescription, s.phaseLabel].filter(Boolean).join(" · "),
                                 modality: s.modality,
                               } : null;
                             })()
@@ -4146,6 +4257,7 @@
                           {_m.institutionName && <span style={_dim}>Institution Name: <span style={_bright}>{_m.institutionName}</span></span>}
                           {_m.institutionAddress && <span style={{ ..._mono, fontSize: 10, color: "#9ca3af" }}>Institution Residence: <span style={_bright}>{_m.institutionAddress}</span></span>}
                           <span style={{ ..._mono, color: "#cbd5e1", marginTop: 2 }}>{`Slices: ${dicomSliceBySlot[0]?.current ?? 1}/${dicomSliceBySlot[0]?.total ?? 1}`}</span>
+                          {bValueByViewport.DICOM_SINGLE && <span style={{ ..._mono, color: "#fbbf24", fontWeight: 700 }}>{bValueByViewport.DICOM_SINGLE}</span>}
                           <span style={{ ..._mono, color: "#cbd5e1" }}>{`X:${dicomMouseBySlot[0]?.x ?? "-"} Y:${dicomMouseBySlot[0]?.y ?? "-"}`}</span>
                         </div>
                       );
@@ -4261,6 +4373,7 @@
                   </div>
                 </div>
 
+                {!embed && (
                 <ViewerSidePanel
                   showReport={showReport}
                   showSidebar={showSidebar}
@@ -4371,6 +4484,7 @@
                 
                   onRequestFullscreen={() => viewerRootRef.current?.requestFullscreen?.().catch(() => {})}
                 />
+                )}
               </div>
             )}
 
@@ -4796,6 +4910,22 @@
               </div>
             )}
 
+            {/* Safety: never let a partially read study look complete. */}
+            {seriesGrouping.unreadable > 0 && (
+              <div
+                role="alert"
+                style={{
+                  position: "absolute", top: 8, left: "50%", transform: "translateX(-50%)",
+                  zIndex: 200, background: "#7f1d1d", border: "1px solid #f87171",
+                  borderRadius: 6, padding: "6px 12px", color: "#fff",
+                  fontSize: 12, fontWeight: 600,
+                }}
+              >
+                INCOMPLETE STUDY: {seriesGrouping.unreadable} of {seriesGrouping.total} images could
+                not be read. Series may have missing slices — reload before reporting.
+              </div>
+            )}
+
             {/* ─── Series picker (left strip) ─────────────────────────── */}
             {!isNifti && ((showReport && reportViewerCollapsed) || hideEmptySeriesStripMobile ? null : (
               <>
@@ -4840,15 +4970,18 @@
                 style={{
                   position: "absolute",
                   top: 10,
-                  left: 10,
+                  left: stripInset,
                   bottom: 10,
                   zIndex: 50,
                 }}
               >
                 <SeriesPickerStrip
-                  series={seriesGrouping.series}
+                  series={stripSeries}
                   thumbs={seriesThumbs}
-                  activeSeriesUid={
+                  compact={isNarrowScreen}
+                  nonImageCount={seriesGrouping.nonImage}
+                  partial={seriesGrouping.partial}
+                  activeSeriesUid={!hasGroupedSeries ? SINGLE_SERIES_UID :
                     // For multi-cell layouts (compare/multi-grid), activeSeriesUid
                     // is null because viewportSeriesMap drives the colored rings.
                     // For 3-up MPR (main2), use the focused viewport's series.
@@ -4862,7 +4995,7 @@
                           ? (mprViewportSeries[activeDicomSlot] || currentSeriesUid)
                           : currentSeriesUid   // single 1x1 grid
                   }
-                  viewportSeriesMap={
+                  viewportSeriesMap={!hasGroupedSeries ? null :
                     (layoutMode === "compare2x2" || useMultiGrid) ? compareViewportSeries
                     : (layoutMode === "volMpr" || layoutMode === "volMip") ? null
                     : dicomGrid?.mode === "main2" ? mprViewportSeries
@@ -4873,7 +5006,7 @@
                   forceShow={true}
                   onClose={() => setShowSeriesStrip(false)}
                   onSelectSeries={(uid) => {
-                    if (!uid) return;
+                    if (!uid || uid === SINGLE_SERIES_UID) return; // already on screen
                     if (layoutMode === "compare2x2" || useMultiGrid) {
                       const targetSlot = useMultiGrid
                         ? activeDicomSlot
@@ -4919,6 +5052,30 @@
             ))}
           </CCardBody>
         </CCard>
+
+        {layoutMode === "volMpr" && mprProgress && (
+          <div
+            role="status"
+            style={{
+              position: "fixed",
+              left: "50%",
+              bottom: 24,
+              transform: "translateX(-50%)",
+              zIndex: 9998,
+              pointerEvents: "none",
+              padding: "6px 14px",
+              borderRadius: 6,
+              fontSize: 13,
+              fontWeight: 600,
+              color: "#111827",
+              background: "#fbbf24",
+            }}
+          >
+            {mprProgress.done
+              ? `MPR incomplete: ${mprProgress.failed} of ${mprProgress.total} slices failed to load. Reopen MPR to retry.`
+              : `MPR still loading: ${mprProgress.loaded} / ${mprProgress.total} slices. Reformats are incomplete.`}
+          </div>
+        )}
 
         {showViewerCloseConfirm && (
           <div

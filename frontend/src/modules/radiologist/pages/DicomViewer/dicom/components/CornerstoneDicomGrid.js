@@ -154,6 +154,7 @@ export default function CornerstoneDicomGrid({
   filename,
   overlayMeta = {},
   showMetadata = true,
+  getBValueLabel,
   // Horos-style reference lines: plane-intersection lines per slot.
   // { [slot]: [{x1,y1,x2,y2,color}] } — computed by useLocatorLines.
   referenceLinesBySlot = {},
@@ -171,6 +172,7 @@ export default function CornerstoneDicomGrid({
       color: "#cbd5e1", background: "rgba(0,0,0,0.48)", padding: "2px 6px",
       borderRadius: 4, pointerEvents: "none", lineHeight: 1.3 }}>
       <div>{`Slices: ${dicomSliceBySlot[slot]?.current || 1}/${dicomSliceBySlot[slot]?.total || 1}`}</div>
+      {getBValueLabel?.(slot) && <div style={{ color: "#fbbf24", fontWeight: 700 }}>{getBValueLabel(slot)}</div>}
       <div>{`X:${dicomMouseBySlot[slot]?.x ?? "-"} Y:${dicomMouseBySlot[slot]?.y ?? "-"}`}</div>
     </div>
   );
@@ -245,6 +247,7 @@ export default function CornerstoneDicomGrid({
         <span style={{ ...mono, color: "#cbd5e1", marginTop: 2 }}>
           {`Slices: ${dicomSliceBySlot[slot]?.current || 1}/${dicomSliceBySlot[slot]?.total || 1}`}
         </span>
+        {getBValueLabel?.(slot) && <span style={{ ...mono, color: "#fbbf24", fontWeight: 700 }}>{getBValueLabel(slot)}</span>}
         <span style={{ ...mono, color: "#cbd5e1" }}>
           {`X:${dicomMouseBySlot[slot]?.x ?? "-"} Y:${dicomMouseBySlot[slot]?.y ?? "-"}`}
         </span>

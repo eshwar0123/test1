@@ -19,6 +19,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import * as csCore from "@cornerstonejs/core";
+import { createViewerEngine, destroyRenderingEngine } from "../dicom/utils/gpuLifecycle";
 import {
   ToolGroupManager,
   Enums as ToolsEnums,
@@ -156,7 +157,9 @@ export default function useCompareModeLoader({
         toolGroupIdRef.current = toolGroupId;
         localToolGroupId = toolGroupId;
 
-        const engine = new csCore.RenderingEngine(renderingEngineId);
+        // Draws through the page's shared WebGL contexts; fails with a readable
+        // message when the browser has no WebGL to give.
+        const engine = createViewerEngine(renderingEngineId);
         localEngine = engine;
         engineLocalRef.current = engine;
         renderingEngineRef.current = engine;
@@ -254,7 +257,7 @@ export default function useCompareModeLoader({
         const tgId = localToolGroupId || toolGroupIdRef.current;
         if (tgId) ToolGroupManager.destroyToolGroup(tgId);
       } catch {}
-      try { localEngine?.destroy(); } catch {}
+      destroyRenderingEngine(localEngine);
       if (renderingEngineRef.current === localEngine) {
         renderingEngineRef.current = null;
       }

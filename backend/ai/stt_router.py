@@ -16,7 +16,7 @@ import httpx
 
 router = APIRouter(prefix="/ai", tags=["AI"])
 
-MEDGEMMA_URL = os.getenv("MEDGEMMA_URL", "http://100.88.115.54:11437")
+MEDGEMMA_URL = os.getenv("MEDGEMMA_URL", "")
 MEDASR_MODEL_ID = os.getenv("MEDASR_MODEL_ID", "google/medasr")
 HF_TOKEN = os.getenv("HF_API_TOKEN") or os.getenv("HUGGINGFACE_HUB_TOKEN")
 MEDASR_UNAVAILABLE_MSG = (

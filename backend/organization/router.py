@@ -57,6 +57,45 @@ os.makedirs(SINGLE_DIR,      exist_ok=True)
 os.makedirs(EXCEL_DIR,       exist_ok=True)
 os.makedirs(ORG_PROFILE_DIR, exist_ok=True)
 
+# Staging area for chunked uploads: the browser sends a large study in small
+# batches to /uploads/bulk-chunk, then /uploads/bulk-submit moves the staged
+# files into each case folder.  Layout: _staging/<user_id>/<session_id>/<file>
+STAGING_DIR = os.path.join(UPLOADS_ROOT, "_staging")
+os.makedirs(STAGING_DIR, exist_ok=True)
+STAGING_MAX_AGE_SECONDS = 24 * 3600
+
+
+def _staging_session_dir(user_id, session_id) -> str:
+    """Absolute staging folder for one upload session. Both parts must be
+    UUIDs, so neither can be used to escape STAGING_DIR."""
+    try:
+        uid = str(UUID(str(user_id)))
+        sid = str(UUID(str(session_id)))
+    except Exception:
+        raise HTTPException(400, "Invalid upload session_id")
+    return os.path.join(STAGING_DIR, uid, sid)
+
+
+def _purge_stale_staging() -> None:
+    """Remove staging sessions abandoned for over a day (browser closed
+    mid-upload). Best effort — never raises."""
+    import time
+    cutoff = time.time() - STAGING_MAX_AGE_SECONDS
+    try:
+        for uid in os.listdir(STAGING_DIR):
+            user_dir = os.path.join(STAGING_DIR, uid)
+            if not os.path.isdir(user_dir):
+                continue
+            for sid in os.listdir(user_dir):
+                sess = os.path.join(user_dir, sid)
+                try:
+                    if os.path.isdir(sess) and os.path.getmtime(sess) < cutoff:
+                        shutil.rmtree(sess, ignore_errors=True)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
 
 def _gen_case_id() -> str:
     """Generate a unique submission ID: GENRAD-SUB-XXXXXX (6 digits)."""
@@ -516,7 +555,40 @@ def check_case_ids(ids: str = "", user=Depends(get_current_user)):
     return {"taken": taken, "available": available}
 
 
-# 2)  BULK SUBMIT  (Excel + all image files in one multipart request)
+# 2a) BULK CHUNK — one batch of image files for a chunked upload session.
+#     A study with thousands of slices cannot go through a single multipart
+#     request (file-count ceiling, proxy body-size and timeout limits), so
+#     the browser sends it in small batches here and then calls bulk-submit
+#     with the same session_id to finalise.
+@router.post("/uploads/bulk-chunk")
+async def bulk_chunk(
+    request: Request,
+    user=Depends(get_current_user),
+):
+    user_id = user.get("user_id")
+    if not user_id:
+        raise HTTPException(401, "Invalid token payload (user_id missing)")
+
+    form = await request.form(max_files=2000, max_fields=2000)
+    session_dir = _staging_session_dir(user_id, form.get("session_id"))
+    if not os.path.isdir(session_dir):
+        _purge_stale_staging()      # once per session, on its first batch
+    os.makedirs(session_dir, exist_ok=True)
+
+    saved = 0
+    for uf in form.getlist("files"):
+        base = os.path.basename((getattr(uf, "filename", "") or "").replace("\\", "/"))
+        if not base:
+            continue
+        with open(os.path.join(session_dir, base), "wb") as out:
+            shutil.copyfileobj(uf.file, out)
+        saved += 1
+
+    return {"ok": True, "saved": saved}
+
+
+# 2)  BULK SUBMIT  (Excel + case metadata; image files either inline in this
+#     request or staged beforehand through /uploads/bulk-chunk)
 @router.post("/uploads/bulk-submit")
 async def bulk_submit(
     request: Request,
@@ -537,11 +609,41 @@ async def bulk_submit(
     excel: Optional[UploadFile] = form.get("excel") or None
     files: List[UploadFile] = form.getlist("files")
 
+    # `cases` arrives either as a plain form field or as a JSON file part —
+    # the file form is used for big studies, whose thousands of file names
+    # can push the JSON past the multipart per-field size limit.
+    if cases is not None and hasattr(cases, "read"):
+        cases = (await cases.read()).decode("utf-8", errors="replace")
+
     try:
         case_list = json.loads(cases)
         assert isinstance(case_list, list) and len(case_list) > 0
     except Exception:
         raise HTTPException(400, "`cases` must be a non-empty JSON array")
+
+    # Chunked upload: image files were staged earlier via /uploads/bulk-chunk.
+    session_id = form.get("session_id")
+    staged_dir = None
+    if isinstance(session_id, str) and session_id.strip():
+        staged_dir = _staging_session_dir(user_id, session_id.strip())
+        if not os.path.isdir(staged_dir):
+            raise HTTPException(400, "Upload session not found or expired — please upload the files again.")
+        inline_names = {
+            os.path.basename((uf.filename or "").replace("\\", "/")) for uf in files
+        }
+        missing = [
+            os.path.basename(fname)
+            for c in case_list if isinstance(c, dict)
+            for fname in (c.get("matched_files") or [])
+            if os.path.basename(fname) not in inline_names
+            and not os.path.isfile(os.path.join(staged_dir, os.path.basename(fname)))
+        ]
+        if missing:
+            raise HTTPException(
+                400,
+                f"{len(missing)} image file(s) did not reach the server "
+                f"(e.g. {missing[0]}) — please upload again.",
+            )
 
     org_profile = crud.get_org_profile_basics(UUID(user_id))
     org_id   = (org_profile or {}).get("org_id")
@@ -564,6 +666,7 @@ async def bulk_submit(
 
     generated_ids = []
     history_errors = []
+    staged_moved = {}   # basename -> path it was moved to (a file can serve >1 case)
     for idx, c in enumerate(case_list):
         # subject_id comes from the Excel sheet; case_id is server-generated.
         subject_id = str(c.get("subject_id") or "").strip() or str(uuid.uuid4())
@@ -574,15 +677,22 @@ async def bulk_submit(
 
         saved_names: List[str] = []
         for fname in (c.get("matched_files") or []):
-            uf = files_by_name.get(os.path.basename(fname))
-            if uf is None:
+            base = os.path.basename(fname)
+            dest = os.path.join(subject_dir, base)
+            uf = files_by_name.get(base)
+            if uf is not None:
+                try:    uf.file.seek(0)
+                except Exception: pass
+                with open(dest, "wb") as out:
+                    shutil.copyfileobj(uf.file, out)
+            elif staged_dir and base in staged_moved:
+                shutil.copyfile(staged_moved[base], dest)
+            elif staged_dir and os.path.isfile(os.path.join(staged_dir, base)):
+                shutil.move(os.path.join(staged_dir, base), dest)
+                staged_moved[base] = dest
+            else:
                 continue
-            try:    uf.file.seek(0)
-            except Exception: pass
-            dest = os.path.join(subject_dir, os.path.basename(fname))
-            with open(dest, "wb") as out:
-                shutil.copyfileobj(uf.file, out)
-            saved_names.append(os.path.basename(fname))
+            saved_names.append(base)
 
         rel_dir = os.path.relpath(subject_dir, os.getcwd()).replace("\\", "/")
 
@@ -621,6 +731,9 @@ async def bulk_submit(
         }
         generated_ids.append(case_id)
         bg_tasks.add_task(run_qc_for_case, case_meta)
+
+    if staged_dir:
+        shutil.rmtree(staged_dir, ignore_errors=True)
 
     return {
         "ok": True,
@@ -1930,18 +2043,16 @@ def get_case_files(case_id: str, user=Depends(get_current_user)):
     files = []
     if row_storage == "s3" and row_s3_key:
         try:
-            import boto3 as _boto3
-            from s3_storage import presigned_download
+            from s3_storage import presigned_download, list_all_objects, dicom_objects, study_root_prefix
             # Normalise to folder prefix
             if "." in row_s3_key.rsplit("/", 1)[-1]:
                 s3_folder = row_s3_key.rsplit("/", 1)[0] + "/"
             else:
                 s3_folder = row_s3_key.rstrip("/") + "/"
-            bucket = os.environ.get("S3_BUCKET", "onix-s3")
-            region = os.environ.get("AWS_DEFAULT_REGION", "ap-south-1")
-            s3c    = _boto3.client("s3", region_name=region)
-            resp   = s3c.list_objects_v2(Bucket=bucket, Prefix=s3_folder)
-            objs   = resp.get("Contents", [])
+            # Whole study, all pages (a single list call stops at 1,000 objects).
+            s3_folder = study_root_prefix(s3_folder)
+            objs      = list_all_objects(s3_folder)
+            dicom_set = {o["Key"] for o in dicom_objects(objs)}
             print(f"[case-files] S3 folder {s3_folder!r} → {len(objs)} objects")
             for obj in objs:
                 key   = obj["Key"]
@@ -1949,7 +2060,7 @@ def get_case_files(case_id: str, user=Depends(get_current_user)):
                 if not fname:
                     continue
                 ext = os.path.splitext(fname)[1].lower()
-                if ext == ".dcm":
+                if key in dicom_set:
                     ft = "dcm"
                 elif ext == ".nii" or fname.lower().endswith(".nii.gz"):
                     ft = "nii"

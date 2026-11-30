@@ -33,8 +33,19 @@ import {
   ArrowAnnotateTool,
 } from "@cornerstonejs/tools";
 import { initCornerstoneOnce } from "../../hooks/useCornerstoneInit";
+import { toSameOriginUrl } from "../../hooks/useViewerDataLoader";
 import { buildImageId, waitForElementsReady } from "../../utils/viewerUtils";
 import { applyProjectionToViewports, analyzeVolume } from "../utils/projectionModes";
+import {
+  GRAPHICS_LOST_MESSAGE,
+  createViewerEngine,
+  watchGraphicsLoss,
+  destroyRenderingEngine,
+  seriesVolumeId,
+  claimVolume,
+  releaseVolume,
+  dropVolumeIfUnowned,
+} from "../utils/gpuLifecycle";
 
 export const VOL_MIP_VIEWPORT_ID = "MIP_VOL_SINGLE";
 
@@ -93,6 +104,26 @@ export default function useVolumeSliceLoader({
     let cancelled = false;
     let localEngine = null;
     let localTgId = null;
+    let localVolume = null;
+    let localVolumeId = null;
+    let volumeToken = null;
+    let streamTimer = null;
+    let tornDown = false;
+
+    // Shared by effect cleanup and by a lost graphics context: stop loading,
+    // free the GPU side, then drop the volume from the volume cache (the
+    // decoded slices stay in the shared image cache).
+    const teardown = () => {
+      if (tornDown) return;
+      tornDown = true;
+      cancelled = true;
+      clearInterval(streamTimer);
+      try { localVolume?.cancelLoading(); } catch {}
+      try { if (localTgId) ToolGroupManager.destroyToolGroup(localTgId); } catch {}
+      destroyRenderingEngine(localEngine, localVolume);
+      if (renderingEngineRef.current === localEngine) renderingEngineRef.current = null;
+      releaseVolume(localVolumeId, volumeToken);
+    };
 
     const run = async () => {
       try {
@@ -125,7 +156,7 @@ export default function useVolumeSliceLoader({
         if (!series || !Array.isArray(series.urls) || series.urls.length === 0) {
           throw new Error("No series selected for MIP.");
         }
-        const imageIds = series.urls.map(buildImageId);
+        const imageIds = series.urls.map(toSameOriginUrl).map(buildImageId);
         if (imageIds.length < 3) {
           throw new Error("MIP needs a multi-slice series (3 or more slices).");
         }
@@ -136,9 +167,18 @@ export default function useVolumeSliceLoader({
         toolGroupIdRef.current = tgId;
         localTgId = tgId;
 
-        const engine = new csCore.RenderingEngine(reId);
+        // Draws through the page's shared WebGL contexts; fails with a readable
+        // message when the browser has no WebGL to give.
+        const engine = createViewerEngine(reId, true);
         localEngine = engine;
         renderingEngineRef.current = engine;
+        watchGraphicsLoss(engine, () => {
+          if (cancelled) return;
+          console.error("[volMip] WebGL context lost");
+          teardown();
+          setLoading(false);
+          setError(GRAPHICS_LOST_MESSAGE);
+        });
 
         engine.enableElement({
           viewportId: VOL_MIP_VIEWPORT_ID,
@@ -152,13 +192,38 @@ export default function useVolumeSliceLoader({
         viewportIdsRef.current = [VOL_MIP_VIEWPORT_ID];
         engine.resize(true, false);
 
-        const volumeId = `cornerstoneStreamingImageVolume:onix_mip_${Date.now()}`;
+        // Stable per series; only one of our volumes is kept alive at a time.
+        const volumeId = seriesVolumeId("mip", seriesUid);
+        localVolumeId = volumeId;
+        volumeToken = claimVolume(volumeId);
         const volume = await csCore.volumeLoader.createAndCacheVolume(volumeId, { imageIds });
+        if (cancelled) {
+          // Closed while the volume was being created: do not leave it cached.
+          dropVolumeIfUnowned(volumeId);
+          return;
+        }
+        localVolume = volume;
+        // Cornerstone would re-render every few slices while the volume
+        // streams in. Render on a 1 s throttle instead, and once more when the
+        // last slice has arrived.
+        volume.autoRenderOnLoad = false;
         await volume.load();
         if (cancelled) return;
+        const totalFrames = volume.imageIds.length;
+        let lastStreamRenderFrames = -1;
+        streamTimer = setInterval(() => {
+          if (cancelled) { clearInterval(streamTimer); return; }
+          const processed = volume.framesProcessed || 0;
+          if (processed !== lastStreamRenderFrames) {
+            lastStreamRenderFrames = processed;
+            try { engine.renderViewports([VOL_MIP_VIEWPORT_ID]); } catch {}
+          }
+          if (processed >= totalFrames) clearInterval(streamTimer);
+        }, 1000);
 
         const vp = engine.getViewport(VOL_MIP_VIEWPORT_ID);
         await vp.setVolumes([{ volumeId }]);
+        if (cancelled) return;
 
         // Radiology-quality default: open MIP in the series' ACQUISITION plane
         // (sharpest — no cross-slice interpolation). Report geometry up so the
@@ -224,13 +289,7 @@ export default function useVolumeSliceLoader({
 
     run();
 
-    return () => {
-      cancelled = true;
-      try { if (localTgId) ToolGroupManager.destroyToolGroup(localTgId); } catch {}
-      try { localEngine?.destroy(); } catch {}
-      if (renderingEngineRef.current === localEngine) renderingEngineRef.current = null;
-      try { csCore.cache.purgeCache(); } catch {}
-    };
+    return teardown;
   }, [enabled, seriesUid]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /* Plane changes are reoriented in place (no volume reload): the volume is

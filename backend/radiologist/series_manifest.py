@@ -36,6 +36,7 @@ import io
 import json
 import logging
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -67,7 +68,12 @@ MANIFEST_DIR.mkdir(parents=True, exist_ok=True)
 
 # MUST match CACHE_VERSION in useSeriesGrouping.js. Bump both together or
 # clients will silently keep consuming a manifest built by older logic.
-CACHE_VERSION = 4
+CACHE_VERSION = 7
+# The mobile app's /s3-manifest payload shape is unchanged, so its "v" stays put.
+S3_PAYLOAD_VERSION = 4
+# Bump to rebuild cached S3 manifests when slice ordering changes (the payload
+# shape, and so "v", is unchanged apart from the added bValues).
+SLICE_ORDER_VERSION = 3  # 3: adds the fields the web viewer needs
 
 CASE_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,80}$")
 DERIVED_MODE = "drop"
@@ -186,6 +192,62 @@ def _dataset_to_dict(ds: Any, ref: Any) -> Optional[Dict[str, Any]]:
         "imagePositionPatient": _floats(getattr(ds, "ImagePositionPatient", None)),
         "frameOfReferenceUID": (str(getattr(ds, "FrameOfReferenceUID", "") or "") or None),
         "plane": _detect_plane(iop),
+        "pixelSpacing": _floats(getattr(ds, "PixelSpacing", None)),
+        "bitsAllocated": _num(getattr(ds, "BitsAllocated", None)),
+        "bitsStored": _num(getattr(ds, "BitsStored", None)),
+        "highBit": _num(getattr(ds, "HighBit", None)),
+        "pixelRepresentation": _num(getattr(ds, "PixelRepresentation", None)),
+        "acquisitionTime": str(ds.get("AcquisitionTime") or ds.get("SeriesTime") or "") or None,
+        "contrastAgent": str(ds.get("ContrastBolusAgent") or "").strip() or None,
+        "contrastStartTime": str(ds.get("ContrastBolusStartTime") or "") or None,
+        "temporalPosition": _num(ds.get("TemporalPositionIdentifier")),
+        "echoTime": _num(ds.get("EchoTime")),
+        "bValue": _read_b_value(ds),
+    }
+
+
+def _b_value_from_sequence_name(name: str) -> Optional[float]:
+    """e.g. "*ep_b0", "*ep_b1000t", "*ep_b800#3"."""
+    m = re.search(r"ep.*?b(\d+)[a-z]?(?:#\d+)?$", str(name or "").strip(), re.I)
+    return float(m.group(1)) if m else None
+
+
+def _read_b_value(ds: Any) -> Optional[float]:
+    """Standard (0018,9087), else Siemens private (0019,100C), else SequenceName."""
+    def number(tag):
+        try:
+            value = ds[tag].value
+            if isinstance(value, bytes):  # private tag read without a known VR
+                if len(value) == 8 and tag == (0x0018, 0x9087):
+                    return float(np.frombuffer(value, "<f8")[0])
+                value = value.decode("ascii", "ignore").strip("\x00 ")
+            return float(value)
+        except Exception:  # noqa: BLE001
+            return None
+
+    value = number((0x0018, 0x9087))
+    if value is None:
+        try:
+            siemens = "SIEMENS" in str(ds[(0x0019, 0x0010)].value).upper()
+        except Exception:  # noqa: BLE001
+            siemens = False
+        if siemens:
+            value = number((0x0019, 0x100C))
+    if value is None:
+        value = _b_value_from_sequence_name(ds.get("SequenceName"))
+    return value
+
+
+def _timing_fields(insts: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Series-level timing, used by the clients to label dynamic phases."""
+    def first(field):
+        return next((i[field] for i in insts if i.get(field) is not None), None)
+
+    return {
+        "acquisitionTime": min((i["acquisitionTime"] for i in insts if i.get("acquisitionTime")), default=None),
+        "contrastAgent": first("contrastAgent"),
+        "contrastStartTime": first("contrastStartTime"),
+        "temporalPosition": first("temporalPosition"),
     }
 
 
@@ -209,20 +271,33 @@ def _read_header_s3(s3_key: str) -> Optional[Dict[str, Any]]:
         return obj["Body"].read()
 
     for nbytes in (_S3_HEADER_RANGE_BYTES, _S3_HEADER_RANGE_ESCALATED, None):
+        for attempt in range(3):
+            try:
+                data = _get_range(nbytes)
+                break
+            except Exception as exc:  # noqa: BLE001
+                log.warning("[s3-manifest] read failed for %s (attempt %d): %s", s3_key, attempt + 1, exc)
+                time.sleep(0.5 * (attempt + 1))
+        else:
+            return None  # counted as unreadable by the caller
         try:
-            data = _get_range(nbytes)
             ds = pydicom.dcmread(io.BytesIO(data), stop_before_pixels=True, force=True, defer_size="1 KB")
             result = _dataset_to_dict(ds, s3_key)
-            if result:
+            # No Rows after a partial read means it was probably cut off early.
+            if result and (result["rows"] or nbytes is None):
                 return result
         except Exception as exc:  # noqa: BLE001
-            log.debug("[s3-manifest] header read failed for %s (range=%s): %s", s3_key, nbytes, exc)
+            log.debug("[s3-manifest] header parse failed for %s (range=%s): %s", s3_key, nbytes, exc)
     return None
 
 
-def _sort_key_factory(instances: List[Dict[str, Any]]):
-    """Order by ImagePositionPatient projected on the slice normal.
-    InstanceNumber alone mis-orders Siemens interleaved acquisitions."""
+def _order_instances(instances: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Slice order within one series. Mirrors sliceOrder.js — change both together.
+
+    Normally: ImagePositionPatient projected on the slice normal (InstanceNumber
+    alone mis-orders Siemens interleaved acquisitions). When there is more than
+    one image per position (diffusion b0 + b1000, dynamics, multi-echo), order
+    by sub-stack first, then position."""
     normal = None
     for inst in instances:
         iop = inst.get("imageOrientationPatient")
@@ -231,14 +306,48 @@ def _sort_key_factory(instances: List[Dict[str, Any]]):
             normal = (ry * cz - rz * cy, rz * cx - rx * cz, rx * cy - ry * cx)
             break
 
-    def key(inst):
+    def by_number(inst):
+        n = inst.get("instanceNumber")
+        return (float("inf") if n is None else n, str(inst["ref"]))
+
+    def by_position(inst):
         proj = 0.0
         ipp = inst.get("imagePositionPatient")
         if normal and ipp and len(ipp) >= 3:
             proj = sum(ipp[i] * normal[i] for i in range(3))
-        return (proj, inst.get("instanceNumber") or float("inf"), str(inst["ref"]))
+        return (proj, *by_number(inst))
 
-    return key
+    def place(inst):
+        ipp = inst.get("imagePositionPatient")
+        if not ipp:
+            return None
+        iop = inst.get("imageOrientationPatient") or []
+        return tuple(round(v, 3) for v in iop) + tuple(round(v, 1) for v in ipp)
+
+    places = [p for p in map(place, instances) if p is not None]
+    if len(set(places)) == len(places):
+        return sorted(instances, key=by_position)
+
+    def varies(field):
+        return len({i.get(field) for i in instances}) > 1
+
+    # b-value if it separates the images, otherwise temporal position / echo time.
+    fields = ["bValue"] if varies("bValue") else [f for f in ("temporalPosition", "echoTime") if varies(f)]
+
+    def stack(inst):
+        return tuple(-1 if inst.get(f) is None else inst[f] for f in fields)
+
+    # Whatever those tags don't separate is split into InstanceNumber blocks.
+    seen: Dict[Any, int] = {}
+    block: Dict[int, int] = {}
+    for inst in sorted(instances, key=by_number):
+        where = place(inst)
+        key = (stack(inst), where)
+        k = seen.get(key, 0) if where is not None else 0
+        seen[key] = k + 1
+        block[id(inst)] = k
+
+    return sorted(instances, key=lambda i: (stack(i), block[id(i)], *by_position(i)))
 
 
 def _estimate_slice_spacing_mm(instances_sorted):
@@ -331,10 +440,21 @@ def resolve_case_folder(case_id: str) -> Optional[tuple]:
     return None
 
 
+def _study_files(folder: Path) -> List[Path]:
+    return sorted(p for p in folder.rglob("*") if p.is_file() and p.name.upper() != "DICOMDIR")
+
+
+def _read_cached(path: Path) -> Optional[Dict[str, Any]]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
 def build_manifest(case_id: str, folder: Path, url_builder, base: str) -> Dict[str, Any]:
     """Walk a study folder once, group into renderable series, cache to disk."""
     started = time.perf_counter()
-    files = sorted(p for p in folder.rglob("*") if p.is_file())
+    files = _study_files(folder)
     log.info("[manifest] %s: scanning %d files in %s", case_id, len(files), folder)
 
     groups: Dict[str, Dict[str, Any]] = {}
@@ -378,6 +498,10 @@ def build_manifest(case_id: str, folder: Path, url_builder, base: str) -> Dict[s
 
         g["instances"].append(p)
 
+        # Mixed SeriesNumbers under one SeriesInstanceUID: label with the lowest.
+        if p["seriesNumber"] is not None and (g["seriesNumber"] is None or p["seriesNumber"] < g["seriesNumber"]):
+            g["seriesNumber"] = p["seriesNumber"]
+
         for field in ("seriesNumber", "seriesDescription", "modality", "windowCenter",
                       "windowWidth", "plane", "imageOrientationPatient", "frameOfReferenceUID"):
             if g[field] is None and p.get(field) is not None:
@@ -397,7 +521,7 @@ def build_manifest(case_id: str, folder: Path, url_builder, base: str) -> Dict[s
             if original and len(original) != len(insts):
                 insts = original
 
-        insts.sort(key=_sort_key_factory(insts))
+        insts = _order_instances(insts)
 
         desc = g["seriesDescription"] or (
             f"{g['modality']} series" if g["modality"] else "Unnamed series"
@@ -418,10 +542,13 @@ def build_manifest(case_id: str, folder: Path, url_builder, base: str) -> Dict[s
                 url_builder(i["ref"].relative_to(folder).as_posix(), base) for i in insts
             ],
             "positions": [i["imagePositionPatient"] for i in insts],
+            "bValues": [i["bValue"] for i in insts],
             "iop": g["imageOrientationPatient"],
             "frameOfReferenceUID": g["frameOfReferenceUID"],
             "isScout": bool(SCOUT_RE.search(desc)),
             "isImageSeries": True,
+            "droppedDerived": len(g["instances"]) - len(insts),
+            **_timing_fields(insts),
         })
 
     series.sort(key=lambda s: s["seriesNumber"] if s["seriesNumber"] is not None else 10**9)
@@ -430,6 +557,9 @@ def build_manifest(case_id: str, folder: Path, url_builder, base: str) -> Dict[s
         "v": CACHE_VERSION,
         "caseId": case_id,
         "parsedAt": int(time.time() * 1000),
+        "files": [p.name for p in files],
+        "unreadable": orphans,
+        "nonImage": skipped_non_image,
         "series": series,
     }
 
@@ -457,13 +587,6 @@ def get_manifest(request: Request, case_id: str):
     base = str(request.base_url).rstrip("/")
     cached = MANIFEST_DIR / f"{case_id}.json"
 
-    if cached.is_file():
-        return Response(
-            content=cached.read_bytes(),
-            media_type="application/json",
-            headers={"Cache-Control": "public, max-age=86400"},
-        )
-
     resolved = resolve_case_folder(case_id)
     if resolved is None:
         # 204, not 404. "No local manifest" is a normal state the client falls
@@ -471,6 +594,17 @@ def get_manifest(request: Request, case_id: str):
         # retry loops — which is exactly what the missing segmentation route
         # was doing to useVolumeMprCrosshair.
         return Response(status_code=204)
+
+    # Reuse the cache only if it was built cleanly from exactly today's files.
+    # A manifest built mid-upload must not hide the slices that arrived later.
+    old = _read_cached(cached)
+    if (
+        old
+        and old.get("v") == CACHE_VERSION
+        and old.get("unreadable") == 0
+        and old.get("files") == [p.name for p in _study_files(resolved[0])]
+    ):
+        return JSONResponse(old, headers={"Cache-Control": "no-cache"})
 
     folder, url_builder = resolved
     try:
@@ -482,7 +616,7 @@ def get_manifest(request: Request, case_id: str):
     if not payload["series"]:
         return Response(status_code=204)
 
-    return JSONResponse(payload, headers={"Cache-Control": "public, max-age=86400"})
+    return JSONResponse(payload, headers={"Cache-Control": "no-cache"})
 
 
 @router.post("/study/{case_id}/manifest/rebuild")
@@ -514,12 +648,18 @@ S3_MANIFEST_DIR.mkdir(parents=True, exist_ok=True)
 
 # Network-bound (S3 GETs), so a thread pool is effective despite the GIL —
 # mirrors storage/router.py's _normalize_pool for the same reason.
-_S3_MANIFEST_POOL = ThreadPoolExecutor(max_workers=16)
+_S3_MANIFEST_POOL = ThreadPoolExecutor(max_workers=48)
 
 
 def _s3_manifest_cache_path(prefix: str) -> Path:
+    from s3_storage import study_root_prefix
+    prefix = study_root_prefix(prefix)  # one manifest per study, not per series folder
     digest = hashlib.sha1(prefix.encode("utf-8")).hexdigest()
     return S3_MANIFEST_DIR / f"{digest}.json"
+
+
+def _keys_digest(keys: List[str]) -> str:
+    return hashlib.sha1("\n".join(sorted(keys)).encode("utf-8")).hexdigest()
 
 
 def build_s3_manifest(prefix: str, keys: List[str]) -> Dict[str, Any]:
@@ -531,6 +671,9 @@ def build_s3_manifest(prefix: str, keys: List[str]) -> Dict[str, Any]:
     log.info("[s3-manifest] %s: reading headers for %d keys", prefix, len(keys))
 
     parsed = list(_S3_MANIFEST_POOL.map(_read_header_s3, keys))
+    # One more pass over anything the burst lost.
+    for index in [i for i, p in enumerate(parsed) if p is None]:
+        parsed[index] = _read_header_s3(keys[index])
 
     groups: Dict[str, Dict[str, Any]] = {}
     skipped_non_image = skipped_dupes = orphans = 0
@@ -561,6 +704,11 @@ def build_s3_manifest(prefix: str, keys: List[str]) -> Dict[str, Any]:
             "pixelSpacingColMm": p["pixelSpacingColMm"],
             "imageOrientationPatient": p["imageOrientationPatient"],
             "frameOfReferenceUID": p["frameOfReferenceUID"],
+            "pixelSpacing": p["pixelSpacing"],
+            "bitsAllocated": p["bitsAllocated"],
+            "bitsStored": p["bitsStored"],
+            "highBit": p["highBit"],
+            "pixelRepresentation": p["pixelRepresentation"],
             "instances": [],
             "_seen_sop": set(),
         })
@@ -573,9 +721,14 @@ def build_s3_manifest(prefix: str, keys: List[str]) -> Dict[str, Any]:
 
         g["instances"].append(p)
 
+        # Mixed SeriesNumbers under one SeriesInstanceUID: label with the lowest.
+        if p["seriesNumber"] is not None and (g["seriesNumber"] is None or p["seriesNumber"] < g["seriesNumber"]):
+            g["seriesNumber"] = p["seriesNumber"]
+
         for field in ("seriesNumber", "seriesDescription", "modality", "windowCenter",
                       "windowWidth", "plane", "imageOrientationPatient", "frameOfReferenceUID",
-                      "rows", "columns", "pixelSpacingRowMm", "pixelSpacingColMm"):
+                      "rows", "columns", "pixelSpacingRowMm", "pixelSpacingColMm",
+                      "pixelSpacing", "bitsAllocated", "bitsStored", "highBit", "pixelRepresentation"):
             if g[field] is None and p.get(field) is not None:
                 g[field] = p[field]
 
@@ -590,7 +743,7 @@ def build_s3_manifest(prefix: str, keys: List[str]) -> Dict[str, Any]:
             if original and len(original) != len(insts):
                 insts = original
 
-        insts.sort(key=_sort_key_factory(insts))
+        insts = _order_instances(insts)
 
         desc = g["seriesDescription"] or (
             f"{g['modality']} series" if g["modality"] else "Unnamed series"
@@ -613,25 +766,44 @@ def build_s3_manifest(prefix: str, keys: List[str]) -> Dict[str, Any]:
             # until now. The client needs it (paired with positionsMm) to compute plane
             # geometry for cross-series reference lines.
             "imageOrientationPatient": g["imageOrientationPatient"],
+            "bValues": [i["bValue"] for i in insts],
+            # Used by the web viewer's series list.
+            "sopClassUID": g["sopClassUID"],
+            "plane": g["plane"],
+            "defaultWindowCenter": g["windowCenter"],
+            "defaultWindowWidth": g["windowWidth"],
+            "frameOfReferenceUID": g["frameOfReferenceUID"],
+            "pixelSpacing": g["pixelSpacing"],
+            "bitsAllocated": g["bitsAllocated"],
+            "bitsStored": g["bitsStored"],
+            "highBit": g["highBit"],
+            "pixelRepresentation": g["pixelRepresentation"],
             "isScout": bool(SCOUT_RE.search(desc)),
             "sliceSpacingMm": _estimate_slice_spacing_mm(insts),
             "rows": int(g["rows"]) if g["rows"] is not None else None,
             "columns": int(g["columns"]) if g["columns"] is not None else None,
             "pixelSpacingRowMm": g["pixelSpacingRowMm"],
             "pixelSpacingColMm": g["pixelSpacingColMm"],
+            "droppedDerived": len(g["instances"]) - len(insts),
+            **_timing_fields(insts),
         })
 
     series.sort(key=lambda s: s["seriesNumber"] if s["seriesNumber"] is not None else 10**9)
 
     payload = {
-        "v": CACHE_VERSION,
+        "v": S3_PAYLOAD_VERSION,
+        "sliceOrderVersion": SLICE_ORDER_VERSION,
+        "files": keys,
         "prefix": prefix,
         "parsedAt": int(time.time() * 1000),
+        "sourceKeysDigest": _keys_digest(keys),
+        "unreadable": orphans,
+        "nonImage": skipped_non_image,
         "series": series,
     }
 
     out = _s3_manifest_cache_path(prefix)
-    tmp = out.with_suffix(".json.tmp")
+    tmp = out.with_suffix(f".{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(payload), encoding="utf-8")
     tmp.replace(out)  # atomic — a concurrent reader never sees a partial file
 
@@ -651,21 +823,24 @@ def get_s3_manifest(prefix: str):
     if not prefix or ".." in prefix or prefix.startswith("/"):
         raise HTTPException(status_code=400, detail="invalid prefix")
 
-    cached = _s3_manifest_cache_path(prefix)
-    if cached.is_file():
-        return Response(
-            content=cached.read_bytes(),
-            media_type="application/json",
-            headers={"Cache-Control": "no-cache"},
-        )
-
     try:
-        from s3_storage import s3, S3_BUCKET
-        resp = s3.list_objects_v2(Bucket=S3_BUCKET, Prefix=prefix)
-        keys = [o["Key"] for o in resp.get("Contents", []) if o["Key"].lower().endswith(".dcm")]
+        from s3_storage import list_study_dicom_objects, study_root_prefix
+        prefix = study_root_prefix(prefix)
+        keys = [o["Key"] for o in list_study_dicom_objects(prefix)]
     except Exception as exc:  # noqa: BLE001
         log.error("[s3-manifest] list_objects_v2 failed for prefix=%s: %s", prefix, exc)
         raise HTTPException(status_code=502, detail="Upstream storage error")
+
+    # Reuse the cache only if it was built cleanly from exactly today's objects.
+    old = _read_cached(_s3_manifest_cache_path(prefix))
+    if (
+        old
+        and old.get("unreadable") == 0
+        and old.get("sliceOrderVersion") == SLICE_ORDER_VERSION
+        and old.get("sourceKeysDigest") == _keys_digest(keys)
+    ):
+        old.pop("files", None)
+        return JSONResponse(old, headers={"Cache-Control": "no-cache"})
 
     if not keys:
         # 204, not 404 — same reasoning as /manifest: an empty/non-DICOM
@@ -681,7 +856,57 @@ def get_s3_manifest(prefix: str):
     if not payload["series"]:
         return Response(status_code=204)
 
+    payload = {k: v for k, v in payload.items() if k != "files"}
     return JSONResponse(payload, headers={"Cache-Control": "no-cache"})
+
+
+def manifest_state(prefix: str, keys: List[str]):
+    """(state, saved manifest) for a study that currently holds `keys`.
+    ready: current and complete. partial: current, but some files unreadable.
+    stale: older, still usable. missing: nothing the web viewer can use."""
+    saved = _read_cached(_s3_manifest_cache_path(prefix))
+    if not saved or "files" not in saved:
+        return "missing", None
+    current = (
+        saved.get("sliceOrderVersion") == SLICE_ORDER_VERSION
+        and saved.get("sourceKeysDigest") == _keys_digest(keys)
+    )
+    if current:
+        return ("partial" if saved.get("unreadable") else "ready"), saved
+    return ("missing", None) if saved.get("unreadable") else ("stale", saved)
+
+
+@router.get("/series-manifest")
+def get_series_manifest(prefix: str, warm: bool = False):
+    """Web viewer's series list. Never builds inside the request: a missing or
+    outdated manifest is queued and built in the background.
+    warm=true only queues (worklist prefetch)."""
+    from radiologist import manifest_jobs
+
+    prefix = (prefix or "").strip()
+    if not prefix or ".." in prefix or prefix.startswith("/") or not prefix.endswith("/"):
+        raise HTTPException(status_code=400, detail="invalid prefix")
+    prefix = manifest_jobs.study_prefix(prefix)
+    if not prefix:
+        raise HTTPException(status_code=400, detail="invalid prefix")
+    try:
+        from s3_storage import list_study_dicom_objects
+        keys = [o["Key"] for o in list_study_dicom_objects(prefix)]
+    except Exception as exc:  # noqa: BLE001
+        log.error("[series-manifest] listing failed for prefix=%s: %s", prefix, exc)
+        raise HTTPException(status_code=502, detail="Upstream storage error")
+    if not keys:
+        return Response(status_code=204)
+
+    state, saved = manifest_state(prefix, keys)
+    if state != "ready" and not (state == "partial" and manifest_jobs.recently_failed(prefix)):
+        manifest_jobs.queue_manifest(prefix)
+
+    body: Dict[str, Any] = {"status": state}
+    if not warm and state in ("ready", "stale"):
+        body["manifest"] = saved
+    return JSONResponse(body, status_code=202 if state == "missing" else 200,
+                        headers={"Cache-Control": "no-store"})
 
 
 @router.post("/s3-manifest/rebuild")
@@ -903,6 +1128,32 @@ def scan_mpr(prefix: str, series_uid: str, plane: str, index: int, wl: str = "de
     return Response(content=buf.getvalue(), media_type="image/png")
 
 
+_SCAN_SUFFIXES = {"", ".dcm", ".dicom", ".ima", ".nii", ".gz", ".jpg", ".jpeg", ".png"}
+
+
+def _scan_data_dirs():
+    """The only local folders /radiology/file may serve from."""
+    backend = Path(BASE_DIR).parent
+    radiologist = Path(BASE_DIR)
+    return [d.resolve() for d in (
+        backend / "uploads",
+        radiologist / "uploads",
+        radiologist / "dicom_series",
+        radiologist / "dicom_files",
+        radiologist / "nii",
+        Path(BULK_CASES_DIR),
+    )]
+
+
+def _is_servable_scan(path: Path) -> bool:
+    return (
+        any(d in path.parents for d in _scan_data_dirs())
+        and not any(part.startswith(".") for part in path.parts[1:])
+        # DICOM names often end in ".<digits>" (a UID) with no real extension.
+        and (path.suffix.lower() in _SCAN_SUFFIXES or path.suffix[1:].isdigit())
+    )
+
+
 @router.get("/file/{key:path}")
 def stream_instance(key: str, request: Request):
     """
@@ -950,6 +1201,10 @@ def stream_instance(key: str, request: Request):
         if ".." not in decoded and not decoded.startswith("/"):
             key = decoded
 
+    # Hidden files (.env and friends) are never scan data.
+    if any(part.startswith(".") for part in key.replace("\\", "/").split("/")):
+        raise HTTPException(status_code=404, detail="File not found")
+
     range_header = request.headers.get("range")
 
     # ── 1. Local disk ─────────────────────────────────────────────────────
@@ -959,13 +1214,13 @@ def stream_instance(key: str, request: Request):
             candidate.relative_to(root.resolve())
         except (ValueError, OSError):
             continue
-        if candidate.is_file():
+        if candidate.is_file() and _is_servable_scan(candidate):
             from fastapi.responses import FileResponse
             return FileResponse(
                 str(candidate),
                 media_type="application/dicom",
                 headers={
-                    "Cache-Control": "public, max-age=31536000, immutable",
+                    "Cache-Control": "private, max-age=31536000, immutable",
                     "Accept-Ranges": "bytes",
                 },
             )
@@ -975,6 +1230,9 @@ def stream_instance(key: str, request: Request):
         from s3_storage import s3, S3_BUCKET
     except Exception as exc:  # noqa: BLE001
         log.error("[file] no local copy of %s and S3 unavailable: %s", key, exc)
+        raise HTTPException(status_code=404, detail="File not found")
+
+    if not key.startswith("uploads/"):
         raise HTTPException(status_code=404, detail="File not found")
 
     get_kwargs = {"Bucket": S3_BUCKET, "Key": key}
@@ -1024,7 +1282,7 @@ def stream_instance(key: str, request: Request):
         raise HTTPException(status_code=502, detail="Upstream storage error")
 
     headers = {
-        "Cache-Control": "public, max-age=31536000, immutable",
+        "Cache-Control": "private, max-age=31536000, immutable",
         "Accept-Ranges": "bytes",
     }
     if obj.get("ETag"):
