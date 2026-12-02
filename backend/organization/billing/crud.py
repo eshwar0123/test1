@@ -31,15 +31,25 @@ from database import get_conn
 # org_id is listed OR its org_profile.org_name matches (case/spacing-insensitive).
 # To roll out to another organization, add its org_id (or name) here.
 BILLING_ORG_IDS = {
-    "GENRAD-ORG-29839121",   # Caring Hand Diagnostic And Cure Centre
     "GENRAD-ORG-35570243",   # EXPERT IMAGING (folder "EXPERT IMAGING AND PATH LAB")
-    "GENRAD-ORG-16835271",   # Radisure Imaging Centre
+    # Switched off for now - uncomment the id AND the name below to bring them back.
+    # Their wallet and payment rows are kept, so the balance picks up where it left off.
+    # "GENRAD-ORG-29839121",   # Caring Hand Diagnostic And Cure Centre
+    # "GENRAD-ORG-16835271",   # Radisure Imaging Centre
 }
 BILLING_ORG_NAMES = {
-    "caring hand diagnostic and cure centre",
+    # "caring hand diagnostic and cure centre",
     "expert imaging centre",
     "expert imaging and path lab",
-    "radisure imaging centre",
+    # "radisure imaging centre",
+    # Arogya Hospital (upload folder "AROGYA HOSPITAL")
+    "arogya hospital, kanjhawala, delhi - 110081",
+    "arogya hospital",
+    # Shree Shyam Hospital
+    "shree shyam hospital",
+    # Jai Durga (upload folder "JAI DURGA DIGITAL")
+    "jai durga digital x-ray and diagnostic centre",
+    "jai durga digital",
 }
 
 RATE_PER_CASE = 32   # Rs per completed case (opening balance) / per completed X-ray (afterwards)

@@ -35,6 +35,7 @@ from share.router import router as share_router
 from ai.stt_router import router as stt_router
 from ai.llava_router import router as llava_router
 from admin.router import router as admin_router
+from admin.revenue import router as admin_revenue_router
 from chatbot.router import router as chatbot_router
 from ai.medgemma_router import router as medgemma_router
 from ai.template_router import router as template_router
@@ -189,6 +190,7 @@ app.include_router(share_router)
 app.include_router(stt_router)
 app.include_router(llava_router)
 app.include_router(admin_router)
+app.include_router(admin_revenue_router)
 app.include_router(chatbot_router)
 app.include_router(medgemma_router)
 app.include_router(template_router)

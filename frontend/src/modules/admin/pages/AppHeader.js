@@ -42,6 +42,7 @@ const NAV_LINKS = [
   { to: "/admin/organizations", label: "Organisations" },
   { to: "/admin/radiologists",  label: "Radiologists" },
   { to: "/admin/auto-assign",   label: "Auto Assign" },
+  { to: "/admin/revenue",       label: "Revenue Tracker" },
 ];
 
 

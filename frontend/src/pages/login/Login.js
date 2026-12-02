@@ -120,13 +120,6 @@ const cards = [
     path:'/radiologist/login',
     features:['View & report scans','AI-assisted diagnosis','Case repository'],
   },
-  {
-    role:'technician',
-    label:'Technician',
-    sub:'Imaging & Scan Technician',
-    path:'/technician/login',
-    features:['Organization case queue','Completed cases','Edit reports'],
-  },
 ]
 
 /* ── Technician icon ── */

@@ -9,6 +9,7 @@ import {
   cilUser,
   cilContact,
   cilBriefcase,
+  cilChartLine,
 } from "@coreui/icons";
 import CIcon from "@coreui/icons-react";
 import logoDark from "/logo.png";
@@ -142,6 +143,10 @@ export default function AppSidebar({ visible = true }) {
           <NavLink to="/admin/auto-assign" style={navLinkStyle}>
             <CIcon icon={cilTask} style={{ width: 16, height: 16, flexShrink: 0, color: TEXT_MUTED }} />
             <span>Auto Assign</span>
+          </NavLink>
+          <NavLink to="/admin/revenue" style={navLinkStyle}>
+            <CIcon icon={cilChartLine} style={{ width: 16, height: 16, flexShrink: 0, color: TEXT_MUTED }} />
+            <span>Revenue</span>
           </NavLink>
 
           {/* Settings section */}
