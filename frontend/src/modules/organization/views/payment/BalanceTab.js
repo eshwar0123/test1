@@ -83,10 +83,10 @@ export default function BalanceTab() {
                 <tr key={`${r.kind}-${r.payment_id || r.case_id}-${i}`}>
                   <td>{r.kind === "payment" ? fmtDateTime(r.datetime) : r.date}</td>
                   <td>{r.kind === "payment" ? r.transaction_id : r.case_id}</td>
-                  <td>{r.description}</td>
-                  <td className={`num pay-amt ${r.amount < 0 ? "neg" : "pos"}`}>{inrSigned(r.amount)}</td>
+                  <td className={r.status === "failed" ? "pay-desc-failed" : undefined}>{r.description}</td>
+                  <td className={`num pay-amt ${r.status === "failed" ? "void" : r.amount < 0 ? "neg" : "pos"}`}>{r.status === "failed" ? inr(r.amount) : inrSigned(r.amount)}</td>
                   <td className="center">
-                    {r.kind === "payment" && (
+                    {r.kind === "payment" && r.status !== "failed" && (
                       <button
                         type="button" className="pay-icon-btn" title={`Download invoice ${r.invoice_number}`}
                         disabled={busyId === r.payment_id} onClick={() => download(r)}

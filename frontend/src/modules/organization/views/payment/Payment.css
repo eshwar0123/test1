@@ -133,6 +133,9 @@
 .pay-balance.ok { color: #16a34a; }
 .pay-amt.neg { color: #dc2626; font-weight: 600; }
 .pay-amt.pos { color: #16a34a; font-weight: 600; }
+/* failed payment: shown for the record, not counted in the balance */
+.pay-amt.void { color: #dc2626; font-weight: 600; text-decoration: line-through; }
+.pay-desc-failed { color: #dc2626; font-weight: 600; }
 .pay-stats { display: flex; flex-direction: column; justify-content: center; }
 
 /* Add Money: QR + UPI ID in one compact card */

@@ -112,7 +112,8 @@ def _load() -> Dict[str, Any]:
             cur.execute(
                 """SELECT id, org_id, amount, utr, method, created_at,
                           (created_at AT TIME ZONE 'Asia/Kolkata') AS paid_at
-                     FROM organization_schema.billing_payments"""
+                     FROM organization_schema.billing_payments
+                    WHERE status <> 'failed'"""   # money that never arrived is not revenue
             )
             payments = cur.fetchall()
             cur.execute(_CHARGES_SQL, {"xray": billing.XRAY_TYPES})

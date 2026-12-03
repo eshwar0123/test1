@@ -4,7 +4,7 @@
 # Prepaid-balance ("wallet") billing for selected organizations.
 #
 #   balance = opening_balance
-#             + SUM(payments received)
+#             + SUM(payments received)      (a payment marked 'failed' is not counted)
 #             - rate * (X-ray cases completed after charge_from)
 #
 #   opening_balance = -(rate * every case the org had completed the first time
@@ -86,6 +86,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS billing_payments_utr_uq
     ON organization_schema.billing_payments (upper(utr));
 CREATE INDEX IF NOT EXISTS billing_payments_org_idx
     ON organization_schema.billing_payments (org_id, created_at DESC);
+-- 'received' | 'failed'. A payment the org recorded but whose money never
+-- arrived is marked 'failed': it stays in the ledger as "Payment failed" and
+-- no longer adds to the balance.
+ALTER TABLE organization_schema.billing_payments
+    ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'received';
 """
 
 
@@ -211,14 +216,17 @@ def get_summary(org_id: str, ledger_limit: int = 200) -> Dict[str, Any]:
         charges = [dict(r) for r in cur.fetchall()]
 
         cur.execute(
-            """SELECT id, amount, utr, method, created_at
+            """SELECT id, amount, utr, method, created_at, status
                  FROM organization_schema.billing_payments
                 WHERE org_id = %s ORDER BY created_at DESC, id DESC""",
             (org_id,),
         )
         payments = [dict(r) for r in cur.fetchall()]
+        for p in payments:
+            p["failed"] = (p.get("status") or "").lower() == "failed"
 
-        total_paid = round(sum(float(p["amount"]) for p in payments), 2)
+        # Failed payments stay in the ledger but never count towards the balance.
+        total_paid = round(sum(float(p["amount"]) for p in payments if not p["failed"]), 2)
         # Fee per case = rate x views, where one view = 2 slices (rounded up).
         for c in charges:
             c["slices"] = count_slices(c.get("image_names"))
@@ -238,8 +246,9 @@ def get_summary(org_id: str, ledger_limit: int = 200) -> Dict[str, Any]:
                 "payment_id": p["id"],
                 "transaction_id": p["utr"],
                 "datetime": p["created_at"].isoformat(),
-                "invoice_number": invoice_number(p["id"], p["created_at"]),
-                "description": "Payment received",
+                "invoice_number": None if p["failed"] else invoice_number(p["id"], p["created_at"]),
+                "status": "failed" if p["failed"] else "received",
+                "description": "Payment failed" if p["failed"] else "Payment received",
                 "case_id": None, "amount": float(p["amount"])} for p in payments]
         )
         ledger.sort(key=lambda r: r["sort"], reverse=True)
@@ -291,7 +300,7 @@ def list_payments(org_id: str) -> List[Dict[str, Any]]:
 
     def run(cur):
         cur.execute(
-            """SELECT id, amount, utr, method, created_at
+            """SELECT id, amount, utr, method, created_at, status
                  FROM organization_schema.billing_payments
                 WHERE org_id = %s ORDER BY created_at DESC, id DESC""",
             (org_id,),
@@ -302,7 +311,8 @@ def list_payments(org_id: str) -> List[Dict[str, Any]]:
 
 
 def get_payment_invoice(org_id: str, payment_id: int) -> Optional[Dict[str, Any]]:
-    """One payment of this org plus the org's billing details, for the invoice."""
+    """One payment of this org plus the org's billing details, for the invoice.
+    A failed payment has no invoice (returns None)."""
     ensure_tables()
     from organization import crud as org_crud
     org_crud._ensure_gst_column()
@@ -311,7 +321,7 @@ def get_payment_invoice(org_id: str, payment_id: int) -> Optional[Dict[str, Any]
         cur.execute(
             """SELECT id, amount, utr, method, created_at
                  FROM organization_schema.billing_payments
-                WHERE org_id = %s AND id = %s""",
+                WHERE org_id = %s AND id = %s AND status <> 'failed'""",
             (org_id, payment_id),
         )
         p = cur.fetchone()

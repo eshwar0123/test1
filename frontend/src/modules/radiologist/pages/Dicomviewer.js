@@ -1626,6 +1626,11 @@
       }
     };
     const [latestReportVersionHtml, setLatestReportVersionHtml] = useState(null);
+    // Default report: when a case has no saved report, the editor opens with the
+    // normal template matching its study type (applied by ViewerSidePanel through
+    // this ref). "Wanted" is set once the open flow has confirmed nothing is saved.
+    const applyDefaultTemplateRef = useRef(null);
+    const [defaultTemplateWanted, setDefaultTemplateWanted] = useState(false);
     const [dbAnnotations, setDbAnnotations] = useState([]);
 
     // Step 2: Fetch saved report on case load
@@ -3137,6 +3142,7 @@
         // reset when closing
         setReportInitialized(false);
         setReportViewerCollapsed(false);
+        setDefaultTemplateWanted(false);
         return;
       }
 
@@ -3189,7 +3195,21 @@
         }, 10);
         return () => clearTimeout(t);
       }
-    }, [showReport, reportData, latestReportVersionHtml]);
+
+      // Nothing saved for this case (no snapshot, no structured fields, no AI
+      // report): show the normal template for its study type instead of the
+      // blank layout. Runs after initReportTemplate's own deferred fill.
+      const hasSavedContent =
+        aiInvolved ||
+        reportData?.technique ||
+        reportData?.findings ||
+        reportData?.impression ||
+        reportData?.opinions;
+      if (defaultTemplateWanted && !hasSavedContent && !latestReportVersionHtml) {
+        const t = setTimeout(() => applyDefaultTemplateRef.current?.(), 20);
+        return () => clearTimeout(t);
+      }
+    }, [showReport, reportData, latestReportVersionHtml, defaultTemplateWanted]);
     
 
     
@@ -3853,6 +3873,10 @@
                     const el = reportEditorRef.current;
                     if (el) el.innerHTML = fixed;
                   }, 80);
+                } else if (resp.ok) {
+                  // No saved report for this case yet: open with the normal
+                  // template for its study type.
+                  setDefaultTemplateWanted(true);
                 }
               } catch (e) {
                 console.warn("[onToggleReport] fetch latest report_versions failed:", e);
@@ -4382,6 +4406,7 @@
                   reportViewerCollapsed={reportViewerCollapsed}
                   setReportViewerCollapsed={setReportViewerCollapsed}
                   reportExists={reportExists}
+                  applyDefaultTemplateRef={applyDefaultTemplateRef}
                   exportReportPdf={exportReportPdf}
                   downloadReportPdf={downloadReportPdf}
                   saveReportToDb={saveReportToDb}
@@ -4812,6 +4837,7 @@
                   reportViewerCollapsed={reportViewerCollapsed}
                   setReportViewerCollapsed={setReportViewerCollapsed}
                   reportExists={reportExists}
+                  applyDefaultTemplateRef={applyDefaultTemplateRef}
                   exportReportPdf={exportReportPdf}
                   downloadReportPdf={downloadReportPdf}
                   saveReportToDb={saveReportToDb}
