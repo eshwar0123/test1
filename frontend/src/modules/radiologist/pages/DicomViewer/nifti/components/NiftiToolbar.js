@@ -9,6 +9,7 @@ import {
   RENDER_QUALITY_OPTIONS,
   DEFAULT_RENDER_QUALITY,
 } from "../utils/niftiProjectionModes";
+import KeyImageToolItem from "../../keyImages/KeyImageToolItem";
 
 export default function NiftiToolbar({
   showGridMenu,
@@ -65,6 +66,10 @@ export default function NiftiToolbar({
   niftiSlabThicknessMm,
   onNiftiSlabThicknessChange,
   renderQuality = DEFAULT_RENDER_QUALITY,
+  // Key images → report (snapshot of the active viewport, see keyImages/)
+  onAddKeyImage,
+  keyImageCount = 0,
+  keyImageCaptureMode = false,
 }) {
   const [showMeasureMenu, setShowMeasureMenu] = useState(false);
   const [showPresetMenu, setShowPresetMenu] = useState(false);
@@ -964,6 +969,17 @@ export default function NiftiToolbar({
           </button>
           <span style={toolLabelStyle}>Capture</span>
         </div>
+
+        {typeof onAddKeyImage === "function" && (
+          <KeyImageToolItem
+            onAddKeyImage={onAddKeyImage}
+            count={keyImageCount}
+            captureMode={keyImageCaptureMode}
+            disabled={!isNifti}
+            toolItemStyle={toolItemStyle}
+            toolLabelStyle={toolLabelStyle}
+          />
+        )}
 
         <div style={toolItemStyle}>
           <button

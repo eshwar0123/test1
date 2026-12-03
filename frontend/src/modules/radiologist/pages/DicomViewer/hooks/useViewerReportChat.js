@@ -10,6 +10,8 @@ import {
   openPrintReport,
 } from "../services/reportService";
 import { HOSPITAL_PROFILE, RADIOLOGIST_PROFILE } from "../utils/constants";
+import { keyImagesStore } from "../keyImages/keyImagesStore";
+import { applyKeyImagesToExportHtml } from "../keyImages/keyImagesUtils";
 
 // HTML-escape user/AI text so we can safely inject as innerHTML below.
 function escapeHtml(s) {
@@ -783,11 +785,22 @@ export default function useViewerReportChat({
     }, 0);
   };
 
-  const buildExportReportHtml = () =>
-    buildExportReportHtmlMarkup({
+  const buildExportReportHtml = () => {
+    const html = buildExportReportHtmlMarkup({
       reportRoot: reportEditorRef.current,
       formatDateTime,
     });
+    // Key images: drop the editor's interactive block and print the confirmed
+    // images (2 per row, "Image 1 / Image 2") between ADVICE and the signature.
+    try {
+      const ki = keyImagesStore.get();
+      if (ki.caseId && ki.caseId === caseId) return applyKeyImagesToExportHtml(html, ki.images);
+      return applyKeyImagesToExportHtml(html, []);
+    } catch (e) {
+      console.warn("[report] key images export skipped:", e);
+      return html;
+    }
+  };
 
   // The report's four sections as printed under their headings (technique / findings /
   // impression / opinions), or null when the editor has no recognisable headings. Every save

@@ -9,6 +9,8 @@ import useReportGhostAutocomplete from "../hooks/useReportGhostAutocomplete";
 import { regionFromStudy } from "../utils/radiologyPhrases";
 import { readReportFileToText } from "../utils/reportFileReader";
 import { REPORT_TEMPLATES, matchDefaultTemplate } from "../utils/reportTemplates";
+import useKeyImagesHost from "../keyImages/useKeyImagesHost";
+import KeyImagesSection from "../keyImages/KeyImagesSection";
 import { GiBrain, GiKneeCap, GiLeg, GiLungs, GiHeartOrgan, GiRibcage, GiStethoscope } from "react-icons/gi";
 import spineImg from "./tpl-icons/spine.png";
 import shoulderImg from "./tpl-icons/shoulder.png";
@@ -481,7 +483,12 @@ export default function ViewerSidePanel({
   reportViewerCollapsed = false,
   setReportViewerCollapsed,
   applyDefaultTemplateRef,
+  // Key images (see keyImages/): hook result from the page + "go to viewer" callback
+  keyImages,
+  onAddKeyImagesFromReport,
 }) {
+  // Host <div> kept inside the editor after ADVICE where the Key Images block is portaled.
+  const keyImagesHost = useKeyImagesHost(reportEditorRef, !!keyImages && showReport);
   // 'idle' | 'thinking' | 'revealing' | 'done' — drives ReportRewriteOverlay.
   // 'thinking' = particles + rings + status rotation while Claude is processing
   // 'revealing' = beam descends, uncovers the (already-updated) editor content
@@ -2880,6 +2887,16 @@ const manualClientIdMap = {
                   display: qcStage === "idle" ? "block" : "none",
                 }}
               />
+              {keyImages && keyImagesHost && (
+                <KeyImagesSection
+                  host={keyImagesHost}
+                  keyImages={keyImages}
+                  onAddClick={() => {
+                    if (typeof setReportViewerCollapsed === "function") setReportViewerCollapsed(false);
+                    onAddKeyImagesFromReport?.();
+                  }}
+                />
+              )}
             </div>
 
             {qcStage === "running" && (

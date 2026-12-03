@@ -93,6 +93,9 @@
     DEFAULT_RENDER_QUALITY,
     isCrossPlaneLowRes,
   } from "./DicomViewer/dicom/utils/projectionModes";
+  import { useKeyImages } from "./DicomViewer/keyImages/useKeyImages";
+  import { composeKeyImage } from "./DicomViewer/keyImages/keyImagesUtils";
+  import KeyImageCaptureBar from "./DicomViewer/keyImages/KeyImageCaptureBar";
 
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -1873,6 +1876,64 @@
       const idxB = vp?.getSliceIndex?.();
       if (Number.isFinite(idxB)) return Number(idxB);
       return 0;
+    };
+
+    // ── Key images → report ───────────────────────────────────────────────
+    // Snapshot the active viewport (same capture path as the AI/Capture tools, plus the
+    // measurement SVG layer), upload it to the case, and it appears in the report's
+    // "Key Images" block after ADVICE (see DicomViewer/keyImages/).
+    const keyImages = useKeyImages(caseId);
+    const addKeyImageFromViewport = async () => {
+      if (!caseId) {
+        setSaveNotice("Key image: no case id for this study.");
+        setTimeout(() => setSaveNotice(""), 2200);
+        return;
+      }
+      const base64 = captureViewportBase64();
+      if (!base64) {
+        setSaveNotice("Key image failed: no active viewport.");
+        setTimeout(() => setSaveNotice(""), 2200);
+        return;
+      }
+      let vp = null;
+      let viewerKind = "dicom";
+      let seriesDesc = null;
+      if (isCornerstoneNifti) {
+        vp = renderingEngineRef.current?.getViewport?.(`NIFTI_SLOT_${activeNiftiSlot}`) || null;
+        viewerKind = "nifti";
+        seriesDesc = niftiSlotPlanes[activeNiftiSlot] || null;
+      } else if (isNifti) {
+        viewerKind = "nifti";
+        seriesDesc = niftiPlane || null;
+      } else if (isCornerstoneDicom) {
+        vp = getActiveDicomViewport();
+        viewerKind = layoutMode === "volMpr" || layoutMode === "volMip" ? "mpr" : "dicom";
+        try {
+          const found = seriesGrouping?.series?.find?.((x) => x.seriesUid === currentSeriesUid);
+          seriesDesc = found?.seriesDescription || dicomSlotPlanes[activeDicomSlot] || null;
+        } catch { seriesDesc = null; }
+      }
+      try {
+        const { dataUrl, width, height } = await composeKeyImage(base64, vp?.element || null);
+        await keyImages.addDataUrl(dataUrl, {
+          series_desc: seriesDesc,
+          instance_index: vp ? getViewportSliceIndex(vp) + 1 : null,
+          viewer_kind: viewerKind,
+          width,
+          height,
+        });
+        setSaveNotice(`Key image ${keyImages.images.length + 1} added to report`);
+        setTimeout(() => setSaveNotice(""), 2000);
+      } catch (e) {
+        console.error("[keyImages] add failed:", e);
+        setSaveNotice(`Key image failed: ${e?.message || "upload error"}`);
+        setTimeout(() => setSaveNotice(""), 3000);
+      }
+    };
+    // "+ Add Key Images" in the report: open the viewer column and start capture mode.
+    const startKeyImageCaptureFromReport = () => {
+      keyImages.startCapture();
+      setReportViewerCollapsed(false);
     };
 
     const setViewportSliceIndex = (vp, targetIdx) => {
@@ -4005,6 +4066,9 @@
                     scrollCornerstoneDicom={scrollCornerstoneDicom}
                     rotateCornerstoneDicom={rotateDicomWithHistory}
                     saveSelectedViewportAsPng={saveSelectedViewportAsPng}
+                    onAddKeyImage={embed ? undefined : addKeyImageFromViewport}
+                    keyImageCount={keyImages.images.length}
+                    keyImageCaptureMode={keyImages.captureMode}
                     setIsPlaying={setIsPlaying}
                     isPlaying={isPlaying}
                     saveNotice={saveNotice}
@@ -4397,6 +4461,7 @@
                   </div>
                 </div>
 
+                {!embed && <KeyImageCaptureBar keyImages={keyImages} />}
                 {!embed && (
                 <ViewerSidePanel
                   showReport={showReport}
@@ -4405,6 +4470,8 @@
                   setShowReport={reportOnly ? closeReportOnly : setShowReport}
                   reportViewerCollapsed={reportViewerCollapsed}
                   setReportViewerCollapsed={setReportViewerCollapsed}
+                  keyImages={keyImages}
+                  onAddKeyImagesFromReport={startKeyImageCaptureFromReport}
                   reportExists={reportExists}
                   applyDefaultTemplateRef={applyDefaultTemplateRef}
                   exportReportPdf={exportReportPdf}
@@ -4560,6 +4627,9 @@
                     niftiTool={niftiTool}
                     setNiftiTool={setNiftiTool}
                     saveSelectedViewportAsPng={saveSelectedViewportAsPng}
+                    onAddKeyImage={embed ? undefined : addKeyImageFromViewport}
+                    keyImageCount={keyImages.images.length}
+                    keyImageCaptureMode={keyImages.captureMode}
                     rotateCornerstoneNifti={rotateCornerstoneNifti}
                     setNiftiRotation={setNiftiRotation}
                     scrollCornerstoneNifti={scrollCornerstoneNifti}
@@ -4829,6 +4899,7 @@
                     absolute-positioned strip near the close of CCardBody. */}
                 </div>
 
+                <KeyImageCaptureBar keyImages={keyImages} />
                 <ViewerSidePanel
                   showReport={showReport}
                   showSidebar={showSidebar}
@@ -4836,6 +4907,8 @@
                   setShowReport={reportOnly ? closeReportOnly : setShowReport}
                   reportViewerCollapsed={reportViewerCollapsed}
                   setReportViewerCollapsed={setReportViewerCollapsed}
+                  keyImages={keyImages}
+                  onAddKeyImagesFromReport={startKeyImageCaptureFromReport}
                   reportExists={reportExists}
                   applyDefaultTemplateRef={applyDefaultTemplateRef}
                   exportReportPdf={exportReportPdf}

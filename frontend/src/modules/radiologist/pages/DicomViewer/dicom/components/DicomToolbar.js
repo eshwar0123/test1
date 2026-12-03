@@ -9,6 +9,7 @@ import {
   RENDER_QUALITY_OPTIONS,
   DEFAULT_RENDER_QUALITY,
 } from "../utils/projectionModes";
+import KeyImageToolItem from "../../keyImages/KeyImageToolItem";
 
 const CT_PRESETS = [
   { label: "Brain",       width: 80,   center: 40 },
@@ -75,6 +76,10 @@ export default function DicomToolbar({
   isVolumeLayout = false,
   mprSeriesList = [],
   onMprSeriesSelect,
+  // Key images → report (snapshot of the active viewport, see keyImages/)
+  onAddKeyImage,
+  keyImageCount = 0,
+  keyImageCaptureMode = false,
 }) {
   const [showMeasureMenu, setShowMeasureMenu] = useState(false);
   const [showPresetMenu, setShowPresetMenu] = useState(false);
@@ -798,6 +803,16 @@ export default function DicomToolbar({
           </button>
           <span style={toolLabelStyle}>Capture</span>
         </div>
+        )}
+
+        {typeof onAddKeyImage === "function" && (
+          <KeyImageToolItem
+            onAddKeyImage={onAddKeyImage}
+            count={keyImageCount}
+            captureMode={keyImageCaptureMode}
+            toolItemStyle={toolItemStyle}
+            toolLabelStyle={toolLabelStyle}
+          />
         )}
 
         <div style={toolItemStyle}>

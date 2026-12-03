@@ -28,6 +28,7 @@ from pydantic import BaseModel, EmailStr
 from radiologist.router import router as radiologist_router
 from radiologist.earnings import router as radiologist_earnings_router
 from radiologist.series_manifest import router as series_manifest_router
+from radiologist.key_images import router as key_images_router  # key images → report
 from organization.router import router as organization_router
 from organization.billing.router import router as billing_router
 from technician.router import router as technician_router
@@ -183,10 +184,16 @@ app.include_router(radiologist_earnings_router)
 # No prefix — the router carries its own /radiology, and nginx's
 # `proxy_pass http://127.0.0.1:8100/` already strips the /api segment.
 app.include_router(series_manifest_router)
+app.include_router(key_images_router)
 app.include_router(organization_router)
 app.include_router(billing_router)
 app.include_router(technician_router)
 app.include_router(share_router)
+try:  # patient report chat: a problem in it must never stop the Onix backend
+    from report_chat.router import router as report_chat_router
+    app.include_router(report_chat_router)
+except Exception as _report_chat_err:
+    print(f"[report-chat] not loaded: {_report_chat_err}")
 app.include_router(stt_router)
 app.include_router(llava_router)
 app.include_router(admin_router)

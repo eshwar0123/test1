@@ -1,4 +1,6 @@
 import { buildBrahmShaktiSignatureHtml } from "../utils/constants";
+import { addReportChatBox, findReportChatButton, linkReportChat } from "./reportChatBox";
+import { addReportPages, findReportPages } from "./reportPages";
 
 async function getJsPdfCtor() {
   if (window?.jspdf?.jsPDF) return window.jspdf.jsPDF;
@@ -46,40 +48,14 @@ async function getHtml2Canvas() {
   return window?.html2canvas || null;
 }
 
-// The PDF is one tall html2canvas image sliced into A4 pages, so a block that
-// straddles a page boundary gets cut in half (e.g. the signature image on one
-// page and the doctor's name on the next). Before rendering, push any such
-// block down to the top of the next page with a spacer.
-const PDF_PAGE_PX = (794 * 297) / 210; // A4 page height at the 794px render width
-
-async function keepBlocksTogether(mount) {
+// Pictures must be loaded before the report is drawn. Where the pages are cut is decided in reportPages.js.
+async function imagesLoaded(mount) {
   const imgs = Array.from(mount.querySelectorAll("img"));
   await Promise.all(
     imgs.map((img) =>
       img.complete ? null : new Promise((r) => { img.onload = img.onerror = r; })
     )
   );
-
-  const targets = [];
-  const add = (el) => { if (el && !targets.includes(el)) targets.push(el); };
-  mount.querySelectorAll(".report-sign-section").forEach(add);
-  mount.querySelectorAll('img[alt="Radiologist Signature"]').forEach((img) => {
-    if (!img.closest(".report-sign-section")) add(img.parentElement?.parentElement || img);
-  });
-
-  for (const el of targets) {
-    const mountTop = mount.getBoundingClientRect().top;
-    const r = el.getBoundingClientRect();
-    const top = r.top - mountTop;
-    const bottom = r.bottom - mountTop;
-    if (bottom - top >= PDF_PAGE_PX) continue; // taller than a page — can't keep whole
-    const boundary = (Math.floor(top / PDF_PAGE_PX) + 1) * PDF_PAGE_PX;
-    if (bottom > boundary + 0.5) {
-      const spacer = document.createElement("div");
-      spacer.style.height = `${Math.ceil(boundary - top)}px`;
-      el.parentNode.insertBefore(spacer, el);
-    }
-  }
 }
 
 // ✅ NEW: blob -> base64
@@ -124,34 +100,24 @@ export async function generateReportPdfBlobFromHtml({ bodyHtml, caseId }) {
     if (!JsPdf || !html2canvasFn) return null;
 
     await new Promise((r) => requestAnimationFrame(r));
-    await keepBlocksTogether(mount);
+    const chat = await addReportChatBox(mount, caseId);
+    await imagesLoaded(mount);
+    let pages = null;
 
     const canvas = await html2canvasFn(mount, {
       scale: 2,
       useCORS: true,
       backgroundColor: "#ffffff",
+      onclone: (_doc, copy) => {
+        findReportChatButton(copy, chat);
+        pages = findReportPages(copy);
+      },
     });
 
     const pdf = new JsPdf("p", "mm", "a4");
-    const imgData = canvas.toDataURL("image/png");
-    const pageWidth = 210;
-    const pageHeight = 297;
-    const imgWidth = pageWidth;
-    const imgHeight = (canvas.height * imgWidth) / canvas.width;
+    pages = addReportPages(pdf, canvas, pages);
 
-    let heightLeft = imgHeight;
-    let position = 0;
-
-    pdf.addImage(imgData, "PNG", 0, position, imgWidth, imgHeight, undefined, "FAST");
-    heightLeft -= pageHeight;
-
-    while (heightLeft > 0) {
-      position = heightLeft - imgHeight;
-      pdf.addPage();
-      pdf.addImage(imgData, "PNG", 0, position, imgWidth, imgHeight, undefined, "FAST");
-      heightLeft -= pageHeight;
-    }
-
+    linkReportChat(pdf, chat, pages);
     // ✅ Return Blob instead of saving
     const blob = pdf.output("blob");
     return blob;
@@ -678,34 +644,24 @@ export async function downloadReportPdfFromHtml({ bodyHtml, caseId, fileName }) 
     }
 
     await new Promise((r) => requestAnimationFrame(r));
-    await keepBlocksTogether(mount);
+    const chat = await addReportChatBox(mount, caseId);
+    await imagesLoaded(mount);
+    let pages = null;
     const canvas = await html2canvasFn(mount, {
       scale: 2,
       useCORS: true,
       backgroundColor: "#ffffff",
+      onclone: (_doc, copy) => {
+        findReportChatButton(copy, chat);
+        pages = findReportPages(copy);
+      },
     });
 
     const pdf = new JsPdf("p", "mm", "a4");
-    const imgData = canvas.toDataURL("image/png");
-    const pageWidth = 210;
-    const pageHeight = 297;
-    const imgWidth = pageWidth;
-    const imgHeight = (canvas.height * imgWidth) / canvas.width;
-
-    let heightLeft = imgHeight;
-    let position = 0;
-
-    pdf.addImage(imgData, "PNG", 0, position, imgWidth, imgHeight, undefined, "FAST");
-    heightLeft -= pageHeight;
-
-    while (heightLeft > 0) {
-      position = heightLeft - imgHeight;
-      pdf.addPage();
-      pdf.addImage(imgData, "PNG", 0, position, imgWidth, imgHeight, undefined, "FAST");
-      heightLeft -= pageHeight;
-    }
+    pages = addReportPages(pdf, canvas, pages);
 
     const safeId = (caseId || "scan").toString().replace(/[^a-zA-Z0-9_-]+/g, "_");
+    linkReportChat(pdf, chat, pages);
     pdf.save(fileName || `radiology_report_${safeId}.pdf`);
   } finally {
     document.body.removeChild(mount);
